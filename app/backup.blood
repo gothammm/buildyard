@@ -1,0 +1,136 @@
+/// The commands `backup` and `restore`. A backup is one file with the database and the logs of builds that have ended. The key is never in it,
+/// so who finds a backup cannot open the secrets. Damage shows in the checksum of the archive.
+namespace buildyard
+
+/// Runs something that only the folder of the server is for, such as a backup, and that cannot happen twice at once.
+priv fn alone<R, E>(folder: str, f: (str) -> R from { f } fails E) -> R needs { std.sys.Fs } fails { Stop, E } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("$folder/backup") catch { e => fail io(e) } else { fail Stop { code: 1, text: "another backup or restore is going on in $folder" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let work = "$folder/backup"
+    // What a stopped one left.
+    std.sys.Fs.remove_tree(work) ?? ()
+    std.sys.Fs.create_dir_mode(work, 0o700) catch { e => fail io(e) }
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    f(work)?
+}
+
+/// Refuses a database that this version would misunderstand.
+priv fn same_version() needs { sql.Db, bl.Log } fails { Stop } {
+    let found = yard.web.version_of() catch { _ => fail Stop { code: 1, text: "this is not a database of Buildyard" } }
+    if found > yard.web.VERSIONS { fail Stop { code: 1, text: "the database is of a newer version of Buildyard. Use that one" } }
+}
+
+priv fn tar(args: [str]) needs { std.sys.Process } fails { Stop } {
+    // macOS would add files of its own.
+    let all: Vec<str> = ["COPYFILE_DISABLE=1", "tar"]
+    for a in args { all.push(a.clone()) }
+    let _ = yard.run.output_of("env", all, "") catch { yard.run.SourceError.Failed { said } => fail Stop { code: 1, text: said.clone() }, _ => fail Stop { code: 1, text: "tar did not work" } }
+}
+
+priv fn size_text(n: u64) -> str { if n < 1_000_000 { "${n / 1_000 + 1} kB" } else { "${n / 1_000_000} MB" } }
+
+priv fn backup(file: str, data: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    let folder = data_folder(data)?
+    if !(std.sys.Fs.exists("$folder/buildyard.db") ?? false) { fail Stop { code: 1, text: "there is no database in $folder" } }
+    if std.sys.Fs.exists(file) ?? true { fail Stop { code: 1, text: "$file exists" } }
+    alone<(), Stop>(folder) { work => pack(file, folder, work)? }?
+    let size = (std.sys.Fs.stat(file) catch { e => fail io(e) }).len
+    print("Wrote $file, ${size_text(size)}\n")?
+    std.sys.Stdio.eprintln(if std.sys.Env.var_non_empty("BUILDYARD_KEY").is_some() { "Keep BUILDYARD_KEY in another place. Without it, nobody can open the secrets in the backup." } else { "Keep a copy of $folder/key in another place. Without it, nobody can open the secrets in the backup." })
+    0
+}
+
+priv fn pack(file: str, folder: str, work: str) needs { std.sys.Host } fails { Stop } {
+    std.sys.Fs.make_dir_all("$work/logs") catch { e => fail io(e) }
+    packing(file, folder, work) catch { Stop { code, text } => fail Stop { code, text: text.clone() }, e => fail Stop { code: 1, text: "could not read the database: $e" } }
+}
+
+priv fn packing(file: str, folder: str, work: str) needs { std.sys.Host } fails { Stop, sql.Error } {
+    provide { bl.Log.Stderr, sql.sqlite.Open("$folder/buildyard.db", sql.sqlite.OpenOptions {}) } {
+        same_version()?
+        // Another name for the same file: nothing is copied, and housekeeping cannot take it away. Logs of ended jobs do not change.
+        for id in yard.web.ended_logs() catch { f => fail lost(f) } {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(yard.web.log_path(folder, id)), std.path.OsPath.from_str(yard.web.log_path(work, id))) ?? ()
+        }
+        let image = sql.sqlite.Sqlite.export_bytes()?
+        std.sys.Fs.write("$work/buildyard.db", image) catch { e => fail io(e) }
+        // Under another name until it is complete, and only for its owner from the beginning.
+        let part = "$file.part"
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .Truncate, 0o600)?
+            std.sys.Fs.close(move fd)?
+        } catch { e => fail io(e) }
+        defer { std.sys.Fs.remove(part) ?? () }
+        tar(["-czf", part.clone(), "-C", work.clone(), "buildyard.db", "logs"])?
+        try {
+            let fd = std.sys.Fs.open(part, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, .Stable)?
+            std.sys.Fs.rename(part, file)?
+        } catch { e => fail io(e) }
+        yard.web.note_backup() catch { f => fail lost(f) }
+    }
+}
+
+priv fn restore(file: str, data: str, key_file: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    if !(std.sys.Fs.exists(file) ?? false) { fail Stop { code: 1, text: "there is no file $file" } }
+    let folder = data_folder(data)?
+    // Nothing is ever replaced, so a wrong command cannot delete a server.
+    if std.sys.Fs.exists("$folder/buildyard.db") ?? true { fail Stop { code: 1, text: "there is a database in $folder already. Choose another folder with --data, or move that one away" } }
+    if key_file != "" {
+        if std.sys.Fs.exists("$folder/key") ?? true { fail Stop { code: 1, text: "there is a key in $folder already" } }
+        let text = (std.sys.Fs.read_text(key_file) catch { _ => fail Stop { code: 1, text: "cannot read $key_file" } }).trim().clone()
+        if !yard.core.is_hex(text, 64) { fail Stop { code: 2, text: "$key_file must have 64 hex digits" } }
+        keep_key("$folder/key", text)?
+    }
+    if std.sys.Env.var_non_empty("BUILDYARD_KEY").is_none() && !(std.sys.Fs.exists("$folder/key") ?? false) { fail Stop { code: 2, text: "the key of the server is missing. Give the copy of its file key with --key FILE, or set BUILDYARD_KEY" } }
+    match (try alone<i64, Stop>(folder) { work => unpack(file, folder, work)? }) {
+        .Ok(n) => {
+            print("Restored ${counted(n.to_u64(), "pipeline")} into $folder\n")?
+            std.sys.Stdio.eprintln("People, roles and runner tokens are as they were then. Builds that were going on are canceled, and everybody has to log in again.")
+            0
+        }
+        .Err(s) => {
+            if key_file != "" { std.sys.Fs.remove("$folder/key") ?? () }
+            fail Stop { code: s.code, text: s.text.clone() }
+        }
+    }
+}
+
+priv fn unpack(file: str, folder: str, work: str) -> i64 needs { std.sys.Host } fails { Stop } {
+    // The tar of macOS does not look at the checksum.
+    let _ = yard.run.output_of("gzip", ["-t", file.clone()], "") catch { _ => fail Stop { code: 1, text: "$file is damaged, or not a backup of Buildyard" } }
+    tar(["-xzf", file.clone(), "-C", work.clone(), "--no-same-owner"])?
+    // Only plain files with the names that a backup gives them, whatever is in the archive.
+    for e in std.sys.Fs.list(work) catch { x => fail io(x) } {
+        if !((e.name == "buildyard.db" && e.kind == .File) || (e.name == "logs" && e.kind == .Dir)) { fail Stop { code: 1, text: "$file is not a backup of Buildyard: it has ${std.json.encode(e.name)}" } }
+    }
+    let logs: Vec<str> = []
+    for e in std.sys.Fs.list("$work/logs") ?? [] {
+        let id = std.text.strip_suffix(e.name, ".gz") ?? ""
+        if e.kind != .File || "${std.num.parse_i64(id) ?? -1}" != id { fail Stop { code: 1, text: "$file is not a backup of Buildyard: it has ${std.json.encode("logs/${e.name}")}" } }
+        logs.push(e.name.clone())
+    }
+    if !(std.sys.Fs.exists("$work/buildyard.db") ?? false) { fail Stop { code: 1, text: "$file is not a backup of Buildyard: it has no database" } }
+    let n = checked(folder, work) catch { Stop { code, text } => fail Stop { code, text: text.clone() }, e => fail Stop { code: 1, text: "the database in the backup does not open: $e" } }
+    try {
+        for name in logs { std.sys.Fs.rename("$work/logs/$name", "$folder/logs/$name")? }
+        // The database comes last: without it there is no server yet, and the command can run again.
+        std.sys.Fs.rename("$work/buildyard.db", "$folder/buildyard.db")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    } catch { e => fail io(e) }
+    n
+}
+
+priv fn checked(folder: str, work: str) -> i64 needs { std.sys.Host } fails { Stop, sql.Error } {
+    provide { bl.Log.Stderr, sql.sqlite.Open("$work/buildyard.db", sql.sqlite.OpenOptions {}) } {
+        migrate()?
+        let key = sealing_key(folder)?
+        let good = yard.web.fits(key) catch { f => fail lost(f) }
+        if !good { fail Stop { code: 1, text: "the key is not the one of this backup" } }
+        let n = yard.web.after_restore(work) catch { f => fail lost(f) }
+        // All of it into the one file that moves.
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+        n
+    }
+}

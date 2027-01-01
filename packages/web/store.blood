@@ -63,6 +63,51 @@ pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str, key: 
     p
 }
 
+/// What the audit trail says about a pipeline, always in this order.
+priv fn features(p: Pipeline) -> Vec<(str, str)> { [("Name", p.name.clone()), ("Repository", p.repo.clone()), ("Default branch", p.default_branch.clone()), ("Queue", p.queue.clone())] }
+
+/// Jobs of this pipeline that wait or run.
+priv fn open_jobs(id: i64) -> i64 needs { sql.Db, bl.Log } fails { bl.Fail } { count("SELECT count(*) AS n FROM jobs j CROSS JOIN builds b WHERE b.id = j.build_id AND j.finished_ms = 0 AND b.pipeline_id = ?", [sql.int(id)])? + count("SELECT count(*) AS n FROM builds WHERE pipeline_id = ? AND finished_ms = 0", [sql.int(id)])? }
+
+/// Saves the name, repository, default branch and queue. The address of the pipeline stays, because webhooks and links have it.
+pub fn save_pipeline(p: Pipeline, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let old = pipeline_of(p.id)?
+    if slug_of(p.name) == "" || p.name.len() > 60 { fail bl.invalid("name", "must have 1 to 60 characters, with a letter or digit") }
+    if p.queue != old.queue && is_reserved(p.queue)? { fail bl.invalid("queue", "is only for an environment") }
+    if !yard.core.is_branch(p.default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
+    // A build would go on with the code of another repository.
+    if p.repo != old.repo && open_jobs(p.id)? > 0 { fail bl.invalid("repository", "cannot change while a build is going on. Cancel it or let it end first") }
+    let was = features(old)
+    let now = features(p)
+    let facts = [Fact { name: now[i].0.clone(), value: now[i].1.clone(), was: .Some(was[i].1.clone()) } for i in 0..now.len() if now[i].1 != was[i].1]
+    if facts.is_empty() { return }
+    let _ = acted("UPDATE pipelines SET name = ?, repo = ?, default_branch = ?, queue = ? WHERE id = ?", [sql.text(p.name), sql.text(p.repo), sql.text(p.default_branch), sql.text(p.queue), sql.int(p.id)], Act { who: who.clone(), action: "pipeline.changed", pipeline: p.slug.clone(), target: ("pipeline", p.slug.clone()), facts })?
+}
+
+/// The webhook of before is refused from now on.
+pub fn replace_hook(p: Pipeline, key: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    let _ = acted("UPDATE pipelines SET hook = ? WHERE id = ?", [sql.text(seal(key, "hook:${p.slug}", secret()?)?), sql.int(p.id)], Act { who: who.clone(), action: "pipeline.secret_replaced", pipeline: p.slug.clone(), target: ("pipeline", p.slug.clone()) })?
+}
+
+/// Deletes a pipeline with its builds, logs, environments and secrets. 409 while a build is going on.
+pub fn remove_pipeline(data: str, p: Pipeline, who: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Fs } fails { bl.Fail } {
+    if open_jobs(p.id)? > 0 { fail .Conflict }
+    // In parts, so that others do not wait for all of it. Who stops the server in between still has the pipeline, and can delete it again.
+    loop {
+        let some = rows_of<Number>("SELECT id AS n FROM builds WHERE pipeline_id = ? AND finished_ms > 0 LIMIT 50", [sql.int(p.id)])?
+        if some.is_empty() { break }
+        remove_builds(data, [b.n for b in some])?
+    }
+    // A build that started meanwhile keeps the pipeline.
+    if acted("DELETE FROM pipelines WHERE id = ? AND NOT EXISTS (SELECT 1 FROM builds WHERE pipeline_id = pipelines.id)", [sql.int(p.id)], Act { who: who.clone(), action: "pipeline.deleted", pipeline: p.slug.clone(), target: ("pipeline", p.slug.clone()), facts: [told("Name", p.name), told("Repository", p.repo)] })? == 0 { fail .Conflict }
+}
+
+/// Deletes builds with their files. Ids of jobs can be used again, so no file may stay.
+priv fn remove_builds(data: str, ids: Vec<i64>) needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    for id in ids { for j in jobs(id)? { if j.log_bytes > 0 { std.sys.Fs.remove(log_path(data, j.id)) ?? () }; if j.out_bytes > 0 { std.sys.Fs.remove(out_path(data, j.id)) ?? () } } }
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } { for id in ids { let _ = sql.exec("DELETE FROM builds WHERE id = ?", [sql.int(id)])? } } } catch { x => fail broken(x) }
+}
+
 pub struct Start { pub branch: str, pub commit: str = "", pub message: str = "", pub author: str = "", pub source: str, pub by: str = "" }
 
 /// Makes a build with the job that reads its pipeline file, and gives its number.

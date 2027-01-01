@@ -2,7 +2,7 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, People, AddPerson, SetRole, NewPassword, RemovePerson, ApiAudit, ApiBuilds, ApiDeployments }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, People, AddPerson, SetRole, NewPassword, RemovePerson, ApiAudit, ApiBuilds, ApiDeployments, PipeSettings, SavePipe, NewSecret, DropPipe }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
@@ -13,6 +13,10 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .post("/new", .DoNew)
     .get("/p/{slug}", .Pipe)
     .post("/p/{slug}/start", .Start)
+    .get("/p/{slug}/settings", .PipeSettings)
+    .post("/p/{slug}/settings", .SavePipe)
+    .post("/p/{slug}/secret", .NewSecret)
+    .post("/p/{slug}/delete", .DropPipe)
     .get("/p/{slug}/{number}", .Show)
     .post("/p/{slug}/{number}/cancel", .Cancel)
     .post("/p/{slug}/{number}/rebuild", .Rebuild)
@@ -72,19 +76,30 @@ pub bundle Uses = { sql.Db, bl.Log, bl.Live, bl.Later, std.sys.Clock, std.sys.Ra
 pub layer App(o: Options): bl.Web needs { Uses } {
     let tidied: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
     let bell: std.sync.Mutex<Bell> = new_bell()
+    let well: std.cell.Cell<bool> = std.cell.Cell.new(true)
 
     fn respond(req: bl.Req) -> bl.Resp {
         let now = now_ms()
         let rings = can_ring(req)
         if now - tidied.get() > 5_000 {
             tidied.set(now)
-            tidy(o.data) catch { _ => bl.Log.error("housekeeping did not finish") }
+            // It writes to the database, so it also finds out if that works.
+            match try tidy(o.data) { .Ok(_) => well.set(true), .Err(_) => { well.set(false); bl.Log.error("housekeeping did not finish") } }
             rings = true
         }
         let r = bl.secure_headers(req) { req => answer(o, bell, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+        if req.path == "/healthz" && !well.get() { return bl.Resp.text(503, "the database does not take changes") }
         if rings { ring(bell) catch { _ => bl.Log.error("waiting runners were not told") } }
         r
     }
+}
+
+/// What keeps this server from its work, or nothing. Everybody can ask, so it says little.
+priv fn illness(data: str) -> str needs { sql.Db, bl.Log, std.sys.Fs } {
+    if (try count("SELECT count(*) AS n FROM pipelines", [])) is .Err(_) { return "the database does not answer" }
+    // Logs need space.
+    if (try std.sys.Fs.write("$data/health", Vec.filled<u8>(4_096, 0u8))) is .Err(_) { return "the disk does not take files" }
+    ""
 }
 
 priv fn cookie(o: Options) -> str { if o.url.starts_with("https://") { "__Host-buildyard" } else { "buildyard" } }
@@ -134,8 +149,8 @@ priv fn least(r: Route) -> str {
     match r {
         .Home | .Pipe | .Show | .Env | .Log | .Rows | .Runners | .Events | .ApiBuilds | .ApiDeployments | .Settings | .Password | .Theme | .Logout => "viewer"
         .Start | .Cancel | .Rebuild => "member"
-        .New | .DoNew | .Decide | .SaveEnv | .SetVariable | .DropVariable | .DropEnv => "maintainer"
-        .AddToken | .RemoveToken | .Audit | .AuditFile | .ApiAudit | .People | .AddPerson | .SetRole | .NewPassword | .RemovePerson => "admin"
+        .New | .DoNew | .Decide | .SaveEnv | .SetVariable | .DropVariable | .DropEnv | .PipeSettings | .SavePipe | .NewSecret => "maintainer"
+        .AddToken | .RemoveToken | .Audit | .AuditFile | .ApiAudit | .People | .AddPerson | .SetRole | .NewPassword | .RemovePerson | .DropPipe => "admin"
         .Login | .DoLogin | .File | .Hook | .Health | .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => "nobody"
     }
 }
@@ -143,7 +158,7 @@ priv fn least(r: Route) -> str {
 priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let (route, req) = ROUTES.resolve(sent)?
     match route {
-        .Health => return bl.Resp.text(200, "ok")
+        .Health => { let sick = illness(o.data); return bl.Resp.text(if sick == "" { 200 } else { 503 }, if sick == "" { "ok" } else { sick }) }
         .File => {
             let .Some(a) = asset(req.param("name") ?? "") else { fail bl.Fail.NotFound }
             let data = std.enc.base64_decode_vec(std.bytes.of_str(a.1), .Standard) catch { _ => fail bl.Fail.Internal }
@@ -199,7 +214,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         .New => return bl.Resp.html(200, new_page(Shell { title: "Add pipeline", live: "", ..shell }, csrf, NewForm {}, o.local))
         .DoNew => {
             let f = NewForm { name: given(form, "name"), repo: given(form, "repo"), branch: given(form, "branch"), queue: given(form, "queue") }
-            let wrong = if !is_repo(f.repo, o.local) { "The repository must start with https:// or git@, without a password in it${if o.local { ", or be the full path of a folder" } else { "" }}." } else if slug_of(f.queue) != f.queue || f.queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
+            let wrong = wrong_pipeline(f, o.local)
             if wrong == "" {
                 match try add_pipeline(f.name, f.repo, f.branch, f.queue, o.key, me.name) {
                     .Ok(p) => return to("/p/${p.slug}")
@@ -264,6 +279,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         if !yard.core.is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.", "")?) }
         return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
     }
+    if route == .PipeSettings || route == .SavePipe || route == .NewSecret || route == .DropPipe { return for_pipeline(o, route, form, p, me, csrf, Shell { title: "Settings · ${p.name}", live: "", ..shell })? }
     if route == .ApiBuilds {
         let l = builds(p.id, req.query("cursor") ?? "", limit(req)?)?
         return bl.Resp.json(200, BuildPart { items: [BuildItem { number: b.number, state: b.state.clone(), source: b.source.clone(), branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), started_by: b.created_by.clone(), created_ms: b.created_ms, started_ms: b.started_ms, finished_ms: b.finished_ms } for b in l.rows], newer: l.newer.clone(), older: l.older.clone() })
@@ -315,6 +331,39 @@ priv fn limit(req: bl.Req) -> i64 fails { bl.Fail } {
     let n = std.num.parse_i64(req.query("limit") ?? "50") ?? fail bl.invalid("limit", "must be 1 to 100")
     if n < 1 || n > 100 { fail bl.invalid("limit", "must be 1 to 100") }
     n
+}
+
+/// Why a pipeline cannot be like this, as far as the form shows it, or nothing.
+priv fn wrong_pipeline(f: NewForm, local: bool) -> str {
+    if !is_repo(f.repo, local) { "The repository must start with https:// or git@, without a password in it${if local { ", or be the full path of a folder" } else { "" }}." } else if slug_of(f.queue) != f.queue || f.queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
+}
+
+priv fn for_pipeline(o: Options, route: Route, form: bl.Form, p: Pipeline, me: User, csrf: str, s: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let now = NewForm { name: p.name.clone(), repo: p.repo.clone(), branch: p.default_branch.clone(), queue: p.queue.clone() }
+    let here = "/p/${p.slug}/settings"
+    match route {
+        .SavePipe => {
+            let f = NewForm { name: given(form, "name"), repo: given(form, "repo"), branch: given(form, "branch"), queue: given(form, "queue") }
+            let wrong = wrong_pipeline(f, o.local)
+            if wrong == "" {
+                match try save_pipeline(Pipeline { name: f.name.clone(), repo: f.repo.clone(), default_branch: f.branch.clone(), queue: f.queue.clone(), ..p.clone() }, me.name) {
+                    .Ok(_) => return to("/p/${p.slug}")
+                    .Err(x) => wrong = why(x)
+                }
+            }
+            bl.Resp.html(422, pipeline_settings(s, csrf, p, NewForm { why: wrong, ..f }, o.url, o.local, ""))
+        }
+        .NewSecret => { replace_hook(p, o.key, me.name)?; to(here) }
+        .DropPipe => {
+            if given(form, "name") != p.slug { return bl.Resp.html(422, pipeline_settings(s, csrf, p, now, o.url, o.local, "Type ${p.slug} to delete this pipeline.")) }
+            match try remove_pipeline(o.data, p, me.name) {
+                .Ok(_) => to("/")
+                .Err(.Conflict) => bl.Resp.html(409, pipeline_settings(s, csrf, p, now, o.url, o.local, "A build is going on. Cancel it or let it end first."))
+                .Err(f) => fail f.clone()
+            }
+        }
+        _ => bl.Resp.html(200, pipeline_settings(s, csrf, p, now, o.url, o.local, ""))
+    }
 }
 
 priv fn for_people(route: Route, req: bl.Req, form: bl.Form, me: User, csrf: str, s: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {

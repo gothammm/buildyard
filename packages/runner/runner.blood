@@ -347,7 +347,7 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, k
     for v in w.variables { step.env.retain { q => q.0 != v.name }; step.env.push((v.name.clone(), v.value.clone())) }
     let secrets = [(v.name.clone(), v.value.clone()) for v in w.secrets]
     // Another branch never writes to the caches of the default one.
-    let project = yard.run.short_hash("${o.link.server} ${w.project}${if w.branch == w.default_branch { "" } else { " ${w.branch}" }}")
+    let project = yard.run.short_hash("${o.link.server} ${w.repo} ${w.project}${if w.branch == w.default_branch { "" } else { " ${w.branch}" }}")
     let locks = "${std.path.parent(o.home) ?? o.home}/locks"
     std.sys.Fs.make_dir_all(locks) ?? ()
     // Another step could have left something in a cache, so a step with secrets starts without.

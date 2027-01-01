@@ -10,6 +10,8 @@ pub enum Command {
     Serve { o: ServeOptions }
     Work { o: WorkOptions }
     AddUser { name: str, data: str, stdin: bool, role: str }
+    Backup { file: str, data: str }
+    Restore { file: str, data: str, key: str }
 }
 
 /// The server. `local` is one with runners and with folders as repositories.
@@ -55,6 +57,8 @@ Usage:
   buildyard serve           Run the server
   buildyard runner          Run steps for a server, with its token in BUILDYARD_TOKEN
   buildyard user add NAME   Add a person, or give them another password
+  buildyard backup FILE     Write the database and the logs to one file, also while the server runs
+  buildyard restore FILE    Make the folder of a server from a backup
 
 Options of run:
   --clean                   Run the last commit, without your uncommitted changes
@@ -87,6 +91,10 @@ Options of user add:
   --role ROLE               viewer, member, maintainer or admin. Without it, the first person is an admin, others are members,
                             and the role of somebody who is there stays
 
+Options of backup and restore:
+  --data FOLDER             The folder of the server
+  --key FILE                Only restore: the copy of the file key, which is never in a backup
+
 Exit status of run: 0 passed, 1 failed, 2 invalid pipeline or command, 130 interrupted
 "#
 
@@ -115,6 +123,18 @@ pub fn read(args: [str]) -> Command fails { Usage } {
             while i < rest.len { match rest[i] { "--stdin" => stdin = true, "--data" => data = value_of(rest, mut i)?, "--role" => role = value_of(rest, mut i)?, a => fail Usage { text: "user add has no option $a" } }; i += 1 }
             if role != "" && !yard.web.is_role(role) { fail Usage { text: "--role must be viewer, member, maintainer or admin" } }
             .AddUser { name: rest[1].clone(), data, stdin, role }
+        }
+        "backup" | "restore" => {
+            let name = args[0].clone()
+            if rest.len == 0 || rest[0].starts_with("-") { fail Usage { text: "use buildyard $name FILE" } }
+            let data = ""
+            let key = ""
+            let i: u64 = 1
+            while i < rest.len {
+                match rest[i] { "--data" => data = value_of(rest, mut i)?, a => if a == "--key" && name == "restore" { key = value_of(rest, mut i)? } else { fail Usage { text: "$name has no option $a" } } }
+                i += 1
+            }
+            if name == "backup" { .Backup { file: rest[0].clone(), data } } else { .Restore { file: rest[0].clone(), data, key } }
         }
         _ => fail Usage { text: "there is no command ${args[0]}" }
     }

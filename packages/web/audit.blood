@@ -24,19 +24,20 @@ pub struct Act { pub who: str, pub via: str = "page", pub action: str, pub pipel
 
 priv const NOTHING: (str, str) = ("", "")
 
-pub const GROUPS: [(str, str); 6] = [("build", "Builds"), ("deploy", "Deployments"), ("approval", "Approvals"), ("environment", "Environments and secrets"), ("pipeline", "Pipelines"), ("access", "Logins, people and tokens")]
+pub const GROUPS: [(str, str); 7] = [("build", "Builds"), ("deploy", "Deployments"), ("approval", "Approvals"), ("environment", "Environments and secrets"), ("pipeline", "Pipelines"), ("access", "Logins, people and tokens"), ("server", "Backups")]
 
 /// Every action with its name.
-pub const ACTIONS: [(str, str); 27] = [
+pub const ACTIONS: [(str, str); 32] = [
     ("build.started", "Build started"), ("build.rebuilt", "Build restarted"), ("build.canceled", "Build canceled")
     ("deploy.started", "Deployment started"), ("deploy.passed", "Deployment passed"), ("deploy.failed", "Deployment failed"), ("deploy.canceled", "Deployment canceled")
     ("approval.approved", "Step approved"), ("approval.rejected", "Step rejected"), ("approval.expired", "Approval expired")
     ("environment.added", "Environment added"), ("environment.changed", "Environment changed"), ("environment.deleted", "Environment deleted")
     ("environment.secret_set", "Secret set"), ("environment.variable_set", "Variable set"), ("environment.variable_deleted", "Variable deleted")
-    ("pipeline.added", "Pipeline added")
+    ("pipeline.added", "Pipeline added"), ("pipeline.changed", "Pipeline changed"), ("pipeline.secret_replaced", "Webhook secret replaced"), ("pipeline.deleted", "Pipeline deleted")
     ("access.login", "Logged in"), ("access.login_refused", "Login refused"), ("access.logout", "Logged out")
     ("access.user_added", "User added"), ("access.user_removed", "User removed"), ("access.role_changed", "Role changed"), ("access.password_changed", "Password changed")
     ("access.token_added", "Runner token added"), ("access.token_replaced", "Runner token replaced"), ("access.token_deleted", "Runner token deleted")
+    ("server.backup_made", "Backup made"), ("server.restored", "Restored from a backup")
 ]
 
 pub fn Note.title(n: Note) -> str { for a in ACTIONS { if a.0 == n.action { return a.1.clone() } }; n.action.clone() }

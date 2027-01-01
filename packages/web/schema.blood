@@ -1,6 +1,12 @@
 /// The tables. Times are milliseconds since 1970, and 0 or an empty text means that there is none.
 namespace yard.web
 
+/// The version of the tables that this program knows.
+pub const VERSIONS: i64 = 7
+
+/// The version of the tables in the database. It fails if there are none.
+pub fn version_of() -> i64 needs { sql.Db } fails { sql.Error } { sql.query_one<Number>("SELECT coalesce(max(version), 0) AS n FROM bl_migrations WHERE owner = 'buildyard'", [])?.n }
+
 pub fn migrations() -> bl.db.Migrations {
     bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }, bl.db.Migration { version: 6, name: "events in the audit trail", up: .Both(SIXTH) }, bl.db.Migration { version: 7, name: "roles", up: .Both(SEVENTH) }] }
 }

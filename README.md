@@ -90,7 +90,18 @@ BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --bloc
 
 Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190.
 
-`--block-lan` keeps steps away from your local network, the metadata address of a cloud machine and the machine itself. It adds rules to the firewall of the machine for this, so you have to ask for it. Keep a copy of the file `key` in the data folder, apart from backups of the database: it opens the secrets in there.
+`--block-lan` keeps steps away from your local network, the metadata address of a cloud machine and the machine itself. It adds rules to the firewall of the machine for this, so you have to ask for it.
+
+Back up the server while it runs, and move it to another machine:
+
+```
+buildyard backup /backups/buildyard.tar.gz --data /var/lib/buildyard
+buildyard restore /backups/buildyard.tar.gz --data /var/lib/buildyard --key /safe/key
+```
+
+The file `key` in the data folder opens the secrets and is never in a backup. Keep a copy of it in another place.
+
+`/healthz` answers `ok`, or 503 with the reason when the database or the disk does not work. Point your monitoring at it.
 
 Without `concurrency`, steps run one after the other. From 2 on, every step must say what it waits for.
 

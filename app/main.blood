@@ -19,6 +19,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
             .Serve { o } => serve(o)?
             .Work { o } => provide { std.tasks.PoolTasks } { work(o)? }
             .AddUser { name, data, stdin, role } => add_user(name, data, stdin, role)?
+            .Backup { file, data } => backup(file, data)?
+            .Restore { file, data, key } => restore(file, data, key)?
         }
     } catch {
         Stop { code, text } => { if !text.is_empty() { std.sys.Stdio.eprintln("buildyard: $text") }; code }

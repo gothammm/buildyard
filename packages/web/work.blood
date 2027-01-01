@@ -392,9 +392,7 @@ pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Cloc
     for p in pipelines()? { for b in builds(p.id, "", 1)?.rows { keep.push(b.id) } }
     // A few at a time, because everybody waits for this.
     let old: Vec<i64> = [b.n for b in rows_of<Number>("SELECT id AS n FROM builds WHERE finished_ms > 0 AND finished_ms < ? LIMIT ?", [sql.int(now - KEPT_DAYS * DAY_MS), sql.int(5 + keep.len().to_i64())])? if !keep.contains(b.n)]
-    for id in old { for j in jobs(id)? { if j.log_bytes > 0 { std.sys.Fs.remove(log_path(data, j.id)) ?? () }; if j.out_bytes > 0 { std.sys.Fs.remove(out_path(data, j.id)) ?? () } } }
-    if old.is_empty() { return }
-    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } { for id in old { let _ = sql.exec("DELETE FROM builds WHERE id = ?", [sql.int(id)])? } } } catch { x => fail broken(x) }
+    if !old.is_empty() { remove_builds(data, old)? }
 }
 
 /// How long builds stay for reports.
@@ -415,3 +413,28 @@ priv fn end_lost() needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.F
 
 /// A runner may be fine although the server was away, so its jobs get time to report.
 pub fn after_start() needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = change("UPDATE jobs SET lease_ms = ? WHERE state = 'running'", [sql.int(now_ms() + LEASE_MS)])? }
+
+/// Logs of ended jobs, for a backup.
+pub fn ended_logs() -> Vec<i64> needs { sql.Db, bl.Log } fails { bl.Fail } { [j.n for j in rows_of<Number>("SELECT id AS n FROM jobs WHERE log_bytes > 0 AND finished_ms > 0", [])?] }
+
+pub fn note_backup() needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { record(Act { who: "command line", via: "command", action: "server.backup_made" })? }
+
+/// Makes a database from a backup safe to start, and says how many pipelines it has. Nothing of then may run again, above all no deployment that
+/// somebody approved then, and no login of then is valid. `data` has the logs of the backup.
+pub fn after_restore(data: str) -> i64 needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Fs } fails { bl.Fail } {
+    let now = now_ms()
+    for j in rows_of<Number>("SELECT id AS n FROM jobs WHERE log_bytes > 0", [])? {
+        if std.sys.Fs.exists(log_path(data, j.n)) ?? false { continue }
+        let _ = change("DELETE FROM chunks WHERE job_id = ?", [sql.int(j.n)])?
+        let _ = change("UPDATE jobs SET log_bytes = 0, log_lines = 0 WHERE id = ?", [sql.int(j.n)])?
+    }
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let _ = sql.exec("UPDATE jobs SET state = 'canceled', reason = 'cancel', lease_ms = 0, finished_ms = ? WHERE finished_ms = 0", [sql.int(now)])?
+        let ended = sql.exec("UPDATE builds SET state = 'canceled', cancel_ms = ?, finished_ms = ? WHERE finished_ms = 0", [sql.int(now), sql.int(now)])?
+        let _ = sql.exec("UPDATE jobs SET out_bytes = 0 WHERE out_bytes > 0", [])?
+        let _ = sql.exec("DELETE FROM sessions", [])?
+        let _ = sql.exec("DELETE FROM runners", [])?
+        write(Act { who: "command line", via: "command", action: "server.restored", facts: [told("Canceled builds", "$ended")] }, now)?
+    } } catch { x => fail broken(x) }
+    count("SELECT count(*) AS n FROM pipelines", [])?
+}

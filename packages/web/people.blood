@@ -5,8 +5,8 @@ namespace yard.web
 pub const ROLES: [(str, str, str); 4] = [
     ("viewer", "Viewer", "Sees pipelines, builds, logs and runners")
     ("member", "Member", "Also starts, cancels and rebuilds")
-    ("maintainer", "Maintainer", "Also approves deployments, adds pipelines and manages environments and secrets")
-    ("admin", "Admin", "Also manages people and runner tokens, and sees the audit trail")
+    ("maintainer", "Maintainer", "Also approves deployments, adds and changes pipelines and manages environments and secrets")
+    ("admin", "Admin", "Also deletes pipelines, manages people and runner tokens, and sees the audit trail")
 ]
 
 pub fn is_role(s: str) -> bool { for r in ROLES { if r.0 == s { return true } }; false }

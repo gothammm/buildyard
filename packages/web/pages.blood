@@ -109,8 +109,12 @@ pub fn home_page(s: Shell) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails 
 
 pub struct NewForm { pub name: str = "", pub repo: str = "", pub branch: str = "main", pub queue: str = "default", pub why: str = "" }
 
+priv fn pipeline_fields(f: NewForm, local: bool, more: str) -> str {
+    "${field("Name", "name", f.name, "required maxlength=\"60\"$more")}${field("Repository", "repo", f.repo, "required maxlength=\"500\" spellcheck=\"false\" autocapitalize=\"none\"", if local { "An address that starts with https:// or git@, or the full path of a folder on this computer" } else { "An address that starts with https:// or git@. The runner needs access to it" })}${field("Default branch", "branch", f.branch, "required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"")}${field("Queue", "queue", f.queue, "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"", "Runners with a token for this queue take its jobs")}"
+}
+
 pub fn new_page(s: Shell, csrf: str, f: NewForm, local: bool) -> str {
-    page(s, "${heading("Add pipeline", "", "")}<form class=\"box form\" method=\"post\" action=\"/new\">${token(csrf)}${field("Name", "name", f.name, "required maxlength=\"60\" autofocus")}${field("Repository", "repo", f.repo, "required maxlength=\"500\" spellcheck=\"false\" autocapitalize=\"none\"", if local { "An address that starts with https:// or git@, or the full path of a folder on this computer" } else { "An address that starts with https:// or git@. The runner needs access to it" })}${field("Default branch", "branch", f.branch, "required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"")}${field("Queue", "queue", f.queue, "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"", "Runners with a token for this queue take its jobs")}${problem(f.why)}<div class=\"actions\">${button("Add pipeline", "Adding", "primary")}<a class=\"button quiet\" href=\"/\">Cancel</a></div></form>")
+    page(s, "${heading("Add pipeline", "", "")}<form class=\"box form\" method=\"post\" action=\"/new\">${token(csrf)}${pipeline_fields(f, local, " autofocus")}${problem(f.why)}<div class=\"actions\">${button("Add pipeline", "Adding", "primary")}<a class=\"button quiet\" href=\"/\">Cancel</a></div></form>")
 }
 
 pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str, cursor: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
@@ -118,14 +122,22 @@ pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str, curso
     let list = ""
     let found = builds(p.id, cursor, 25)?
     for b in found.rows { list.push(build_row(p, b, now)) }
-    if list == "" { list = "<div class=\"empty\"><b>No builds yet</b><p>Start one here, or push to the repository after you added the webhook.</p></div>" }
+    if list == "" { list = "<div class=\"empty\"><b>No builds yet</b><p>Start one here, or push to the repository after you added the webhook that the settings show.</p></div>" }
     let places = ""
     for x in environments(p.id)? { places.push("<a class=\"row\" href=\"/p/${p.slug}/environments/${x.name}\"><span class=\"what\"><b>${e(x.name)}</b><small>Branches ${e(x.branches)} · ${if x.approval == 1 { "needs approval" } else { "no approval" }}</small></span>${now_there(p, x, now)?}</a>") }
     if places == "" { places = "<div class=\"empty\"><p>An environment is a place to deploy to, with secrets and the approval of a person.</p></div>" }
     let start = "<form class=\"start\" method=\"post\" action=\"/p/${p.slug}/start\">${token(csrf)}<label><span>Branch</span><input name=\"branch\" value=\"${e(p.default_branch)}\" required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"></label>${button("Start build", "Starting", "primary")}</form>"
-    // It has the secret.
-    let hook = if s.can("maintainer") { "<details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>" } else { "" }
-    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}${if s.can("member") { "<div class=\"box form\">$start${problem(why)}</div>" } else { "" }}<div class=\"box\" data-part=\"list\"><div class=\"list\">$list</div>${pager("/p/${p.slug}?", found.newer, found.older, if found.rows.is_empty() { "" } else { "Builds ${found.rows[0].number} to ${found.rows[found.rows.len() - 1].number}" })}</div><section class=\"box\"><h2><b>Environments</b>${if s.can("maintainer") { "<a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a>" } else { "" }}</h2><div class=\"list\">$places</div></section>$hook")
+    let settings = if s.can("maintainer") { "<a class=\"button quiet\" href=\"/p/${p.slug}/settings\">Settings</a>" } else { "" }
+    page(s, "${heading(e(p.name), settings, "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}${if s.can("member") { "<div class=\"box form\">$start${problem(why)}</div>" } else { "" }}<div class=\"box\" data-part=\"list\"><div class=\"list\">$list</div>${pager("/p/${p.slug}?", found.newer, found.older, if found.rows.is_empty() { "" } else { "Builds ${found.rows[0].number} to ${found.rows[found.rows.len() - 1].number}" })}</div><section class=\"box\"><h2><b>Environments</b>${if s.can("maintainer") { "<a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a>" } else { "" }}</h2><div class=\"list\">$places</div></section>")
+}
+
+/// The name, the webhook with its secret, and the end of a pipeline. `why` is for the last one.
+pub fn pipeline_settings(s: Shell, csrf: str, p: Pipeline, f: NewForm, url: str, local: bool, why: str) -> str {
+    let base = "/p/${p.slug}"
+    let form = "<section class=\"box\"><form class=\"form\" method=\"post\" action=\"$base/settings\">${token(csrf)}${pipeline_fields(f, local, "")}${problem(f.why)}<div class=\"actions\">${button("Save", "Saving", "primary")}<a class=\"button quiet\" href=\"$base\">Back</a></div></form></section>"
+    let hook = "<section class=\"box\"><h2><b>Webhook</b></h2><form class=\"form\" method=\"post\" action=\"$base/secret\">${token(csrf)}<p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"><small>After a new secret, pushes are refused until the repository has it too</small></label><div class=\"actions\">${button("Make a new secret", "Making", "quiet")}</div></form></section>"
+    let end = if s.can("admin") { "<details class=\"box\"${if why == "" { "" } else { " open" }}><summary>Delete this pipeline</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its builds, logs, environments and secrets are deleted too. This cannot be undone. The audit trail stays.</p>${field("Type ${p.slug} to confirm", "name", "", "required pattern=\"${p.slug}\" title=\"${p.slug}\" spellcheck=\"false\" autocapitalize=\"none\" autocomplete=\"off\"")}${problem(why)}<div class=\"actions\">${button("Delete ${e(p.name)}", "Deleting", "danger")}</div></form></details>" } else { "" }
+    page(s, "${heading("Settings", "", "<a href=\"$base\">${e(p.name)}</a>")}$form$hook$end")
 }
 
 // ── One build ──

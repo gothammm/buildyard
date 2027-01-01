@@ -18,17 +18,23 @@ priv fn sealing_key(data: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.R
     if key == "" { key = (std.sys.Fs.read_text(file) ?? "").trim().clone() }
     if key == "" && !(std.sys.Fs.exists(file) ?? true) {
         key = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } })
-        try {
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Truncate, 0o600)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, std.bytes.of_str("$key\n"))?
-        } catch { e => fail io(e) }
+        keep_key(file, key)?
     }
     if !yard.core.is_hex(key, 64) { fail Stop { code: 2, text: "BUILDYARD_KEY or $file must have 64 hex digits, such as from openssl rand -hex 32" } }
     key
 }
 
-priv fn migrate() needs { sql.Db } fails { Stop } {
+priv fn keep_key(file: str, key: str) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$key\n"))?
+    } catch { e => fail io(e) }
+}
+
+priv fn migrate() needs { sql.Db, bl.Log } fails { Stop } {
+    // A new folder has no version yet.
+    if (yard.web.version_of() ?? 0) > 0 { same_version()? }
     let _ = bl.db.migrate([yard.web.migrations()]) catch { e => fail Stop { code: 1, text: "could not prepare the database: $e" } }
 }
 
