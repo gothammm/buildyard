@@ -209,8 +209,11 @@ priv fn work(j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { b
 /// The running job that this request holds the lease of. 409 if it is not its job any more.
 pub fn leased(t: Token, req: bl.Req, id: i64) -> Job needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     let .Some(j) = row_of<Job>("SELECT $J FROM jobs WHERE id = ? AND lease = ? AND queue = ? AND state = 'running'", [sql.int(id), sql.text(hash(req.header("x-lease") ?? "")), sql.text(t.queue)])? else { fail .Conflict }
-    let _ = change("UPDATE jobs SET lease_ms = ? WHERE id = ?", [sql.int(now_ms() + LEASE_MS), sql.int(id)])?
-    let _ = change("UPDATE runners SET seen_ms = ? WHERE queue = ? AND name = ?", [sql.int(now_ms()), sql.text(t.queue), sql.text(j.runner)])?
+    // Runners ask every second, and each change is a write to the disk. They give up long before these 3 seconds matter.
+    let now = now_ms()
+    if change("UPDATE jobs SET lease_ms = ? WHERE id = ? AND lease_ms < ?", [sql.int(now + LEASE_MS), sql.int(id), sql.int(now + LEASE_MS - 3_000)])? > 0 {
+        let _ = change("UPDATE runners SET seen_ms = ? WHERE queue = ? AND name = ?", [sql.int(now), sql.text(t.queue), sql.text(j.runner)])?
+    }
     j
 }
 

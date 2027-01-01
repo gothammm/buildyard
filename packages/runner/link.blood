@@ -130,7 +130,8 @@ priv fn turn(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
     let now = std.sys.Clock.now()
     if s.end != .None || now - s.tried < SECOND / 2 { return }
     if s.lines > 0 || s.waiting.len() > 0 { flush(mut s, l, job, lease) }
-    else if now - s.tried > 10 * SECOND || (s.tried == 0 && now - s.heard > SECOND) { s.tried = now; let _ = hear(mut s, post(l, "/api/runner/jobs/$job/beat", lease, yard.core.Going { cancel: false })) }
+    // The answer says whether the build was canceled, and somebody waits for that.
+    else if now - s.heard > SECOND && now - s.tried > SECOND { s.tried = now; let _ = hear(mut s, post(l, "/api/runner/jobs/$job/beat", lease, yard.core.Going { cancel: false })) }
 }
 
 priv fn flush(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
