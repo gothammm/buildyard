@@ -45,6 +45,8 @@ pub struct Options {
     pub url: str
     /// Only this computer uses the server, so a repository can be one of its folders.
     pub local: bool
+    /// 64 hex digits. It encrypts the secrets in the database, and is not in there.
+    pub key: str
 }
 
 pub bundle Uses = { sql.Db, bl.Log, bl.Live, std.sys.Clock, std.sys.Random, std.sys.Fs }
@@ -64,8 +66,8 @@ pub layer App(o: Options): bl.Web needs { Uses } {
 
 priv fn cookie(o: Options) -> str { if o.url.starts_with("https://") { "__Host-buildyard" } else { "buildyard" } }
 
-priv fn with_cookie(move r: bl.Resp, o: Options, value: str, seconds: i64) -> bl.Resp {
-    r.with_added_header("set-cookie", "${cookie(o)}=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds${if o.url.starts_with("https://") { "; Secure" } else { "" }}")
+priv fn with_cookie(move r: bl.Resp, o: Options, name: str, value: str, seconds: i64) -> bl.Resp {
+    r.with_added_header("set-cookie", "$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds${if o.url.starts_with("https://") { "; Secure" } else { "" }}")
 }
 
 priv fn to(path: str) -> bl.Resp { bl.Resp.empty(303).with_header("location", path) }
@@ -118,13 +120,16 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             let form = req.form()?
             let name = (form.field("name") ?? "").trim().lower()
             let back = own_path(form.field("back") ?? "/")
-            let key = match try log_in(name, form.field("password") ?? "") {
+            let marked = "${cookie(o)}-device"
+            let device = device_of(o.key, name, req.cookie(marked) ?? "")?
+            let key = match try log_in(name, form.field("password") ?? "", device) {
                 .Ok(k) => k.clone()
                 .Err(f) => return bl.Resp.html(f.status(), login_page(name, why(f), back))
             }
-            return with_cookie(to(back), o, key, SESSION_DAYS * 86_400)
+            let r = with_cookie(to(back), o, cookie(o), key, SESSION_DAYS * 86_400)
+            return if device == "" { with_cookie(move r, o, marked, device_mark(o.key, name)?, 365 * 86_400) } else { r }
         }
-        .Hook => return hook(req)?
+        .Hook => return hook(o, req)?
         .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish => return for_runner(o, route, req)?
         _ => {}
     }
@@ -139,13 +144,13 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
     let pipe: Option<Pipeline> = if req.param("slug") is .Some(s) { pipeline(s)? } else { .None }
     match route {
         .Home => return bl.Resp.html(200, home_page(shell)?)
-        .Logout => { log_out(key)?; return with_cookie(to("/login"), o, "", 0) }
+        .Logout => { log_out(key)?; return with_cookie(to("/login"), o, cookie(o), "", 0) }
         .New => return bl.Resp.html(200, new_page(Shell { title: "Add pipeline", live: "", ..shell }, csrf, NewForm {}, o.local))
         .DoNew => {
             let f = NewForm { name: given(form, "name"), repo: given(form, "repo"), branch: given(form, "branch"), queue: given(form, "queue") }
             let wrong = if !is_repo(f.repo, o.local) { "The repository must start with https:// or git@, without a password in it${if o.local { ", or be the full path of a folder" } else { "" }}." } else if slug_of(f.queue) != f.queue || f.queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
             if wrong == "" {
-                match try add_pipeline(f.name, f.repo, f.branch, f.queue) {
+                match try add_pipeline(f.name, f.repo, f.branch, f.queue, o.key) {
                     .Ok(p) => return to("/p/${p.slug}")
                     .Err(x) => wrong = why(x)
                 }
@@ -170,7 +175,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             let wrong = if !matches(form.field("old") ?? "", me.password) { "the current password is wrong" } else { wrong_account(me.name, form.field("new") ?? "") }
             if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)) }
             set_account(me.name, form.field("new") ?? "")?
-            return with_cookie(to("/settings?done=1"), o, new_session(me.id)?, SESSION_DAYS * 86_400)
+            return with_cookie(to("/settings?done=1"), o, cookie(o), new_session(me.id)?, SESSION_DAYS * 86_400)
         }
         .Events => {
             let of = req.query("of") ?? ""
@@ -190,6 +195,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
         _ => {}
     }
     let .Some(p) = pipe else { fail bl.Fail.NotFound }
+    let p = Pipeline { hook: hook_secret(o.key, p)?, ..p }
     if route == .Pipe { return bl.Resp.html(200, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "")?) }
     if route == .Start {
         let branch = given(form, "branch")
@@ -239,10 +245,10 @@ priv struct Commit { message: str = "", author: Option<Name> = .None }
 priv struct Push { @std.Json(rename: "ref") ref_: str = "", after: str = "", head_commit: Option<Commit> = .None }
 
 /// A push that GitHub, Gitea or Forgejo reports. The signature is checked before anything is read.
-priv fn hook(req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+priv fn hook(o: Options, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let .Some(p) = pipeline(req.param("slug") ?? "")? else { fail bl.Fail.Unauthorized }
     let tag = std.enc.hex_decode_vec(std.text.strip_prefix(req.header("x-hub-signature-256") ?? "", "sha256=") ?? "") catch { _ => fail bl.Fail.Unauthorized }
-    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(p.hook), req.bytes(), tag) { fail bl.Fail.Unauthorized }
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(hook_secret(o.key, p)?), req.bytes(), tag) { fail bl.Fail.Unauthorized }
     let kind = req.header("x-github-event") ?? req.header("x-gitea-event") ?? ""
     if kind != "push" { return bl.Resp.empty(204) }
     let id = req.header("x-github-delivery") ?? req.header("x-gitea-delivery") ?? ""

@@ -48,12 +48,12 @@ pub fn is_repo(s: str, local: bool) -> bool {
     local && s.starts_with("/")
 }
 
-pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str) -> Pipeline needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str, key: str) -> Pipeline needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let slug = slug_of(name)
     if slug == "" || name.len() > 60 { fail bl.invalid("name", "must have 1 to 60 characters, with a letter or digit") }
     if slug == "new" || pipeline(slug)?.is_some() { fail bl.invalid("name", "is in use") }
     if !yard.core.is_branch(default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
-    let _ = change("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(secret()?), sql.int(now_ms())])?
+    let _ = change("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(seal(key, "hook:$slug", secret()?)?), sql.int(now_ms())])?
     let .Some(p) = pipeline(slug)? else { fail bl.Fail.Internal }
     p
 }

@@ -31,13 +31,7 @@ pub fn word(state: str) -> str {
 
 priv fn status(state: str) -> str { "<span class=\"status ${e(state)}\">${icon(state)}${word(state)}</span>" }
 
-priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
-
-/// `1:47`, or `1:02:03` from an hour on.
-pub fn clock(ms: i64) -> str {
-    let s = std.num.max(ms, 0) / 1000
-    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
-}
+priv fn clock(ms: i64) -> str { yard.core.clock((std.num.max(ms, 0) / 1000).to_u64()) }
 
 /// A time that goes on counts up in the page.
 priv fn timer(from: i64, to: i64, now: i64) -> str {

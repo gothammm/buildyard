@@ -1,0 +1,31 @@
+/// How much disk space a step uses, as Docker measures it from outside, so that a step cannot fake it.
+namespace yard.run
+
+/// One line for each container and volume.
+pub const SIZES: str = "{{range .Containers}}c {{.Names}} {{.Mounts}} {{.Size}}{{println}}{{end}}{{range .Volumes}}v {{.Name}} {{.Size}}{{println}}{{end}}"
+
+/// The bytes of a container with its volumes: its code, its caches and what it wrote anywhere else.
+pub fn used_by(name: str, sizes: str) -> u64 {
+    let mounts: Vec<str> = []
+    let sum: u64 = 0
+    for line in sizes.lines() {
+        let w = line.split(" ")
+        if w.len() >= 4 && w[0] == "c" && w[1] == name { mounts = [m.clone() for m in w[2].split(",")]; sum += bytes_of(w[3]) }
+        if w.len() >= 3 && w[0] == "v" && mounts.contains(w[1]) { sum += bytes_of(w[2]) }
+    }
+    sum
+}
+
+/// Docker writes `0B`, `31.5MB` or `1.2GB`.
+pub fn bytes_of(s: str) -> u64 {
+    let end: u64 = 0
+    let value: u64 = 0
+    let below: u64 = 1
+    let point = false
+    for b in std.bytes.of_str(s) {
+        if b == '.' { point = true } else if b >= '0' && b <= '9' && value < 1_000_000_000 { value = value * 10 + (b - '0').to_u64(); if point { below *= 10 } } else { break }
+        end += 1
+    }
+    let unit: u64 = match s[end..] { "B" => 1, "kB" => 1_000, "MB" => 1_000_000, "GB" => 1_000_000_000, "TB" => 1_000_000_000_000, _ => 0 }
+    if unit >= below { value * (unit / below) } else { value * unit / below }
+}

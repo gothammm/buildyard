@@ -16,7 +16,7 @@ Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood)
 ## Features
 
 - **Parallel steps with clear order.** Set `concurrency`, and each step says with `depends_on` what it waits for. The build page draws it.
-- **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
+- **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors, disk space and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
 - **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
 - **Exact failures.** The command, its line in the pipeline file, the cause such as out of memory or a timeout, and the log line that looks like the error.
@@ -78,10 +78,12 @@ The server:
 buildyard local                        # a server and two runners on this computer
 buildyard serve --url https://ci.example.com --data /var/lib/buildyard
 buildyard user add ada                 # prints a password
-BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com
+BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --block-lan
 ```
 
 Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190.
+
+`--block-lan` keeps steps away from your local network, the metadata address of a cloud machine and the machine itself. It adds rules to the firewall of the machine for this, so you have to ask for it. Keep a copy of the file `key` in the data folder, apart from backups of the database: it opens the secrets in there.
 
 Without `concurrency`, steps run one after the other. From 2 on, every step must say what it waits for.
 

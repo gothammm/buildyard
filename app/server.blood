@@ -11,6 +11,23 @@ priv fn data_folder(given: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.
     data
 }
 
+/// The key for the secrets in the database: BUILDYARD_KEY, or the file `key` in the folder of the server, which the first start makes.
+priv fn sealing_key(data: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Stop } {
+    let file = "$data/key"
+    let key = std.sys.Env.var_non_empty("BUILDYARD_KEY") ?? ""
+    if key == "" { key = (std.sys.Fs.read_text(file) ?? "").trim().clone() }
+    if key == "" && !(std.sys.Fs.exists(file) ?? true) {
+        key = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } })
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Truncate, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("$key\n"))?
+        } catch { e => fail io(e) }
+    }
+    if !yard.core.is_hex(key, 64) { fail Stop { code: 2, text: "BUILDYARD_KEY or $file must have 64 hex digits, such as from openssl rand -hex 32" } }
+    key
+}
+
 priv fn migrate() needs { sql.Db } fails { Stop } {
     let _ = bl.db.migrate([yard.web.migrations()]) catch { e => fail Stop { code: 1, text: "could not prepare the database: $e" } }
 }
@@ -50,6 +67,9 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
     let url = if o.url != "" { o.url.clone() } else { "http://localhost:${o.port}" }
     provide { bl.Log.Stderr, sql.sqlite.Open("$data/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
+        let key = sealing_key(data)?
+        let good = yard.web.fits(key) catch { f => fail lost(f) }
+        if !good { fail Stop { code: 1, text: "the secrets in the database need another key: the file key that was next to it, or the BUILDYARD_KEY of before" } }
         yard.web.after_start() catch { f => fail lost(f) }
         let known = yard.web.has_users() catch { f => fail lost(f) }
         if !known {
@@ -69,7 +89,7 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
             for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
         }
         print("Buildyard is at $url\n")?
-        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local }) } {
+        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key }) } {
             bl.server.serve_live_on(o.listen, o.port, bl.server.Limits {}) catch {
                 std.sys.IoError { kind, .. } => fail Stop { code: 1, text: "cannot listen on port ${o.port}: ${std.sys.IoKind.message(kind)}" }
                 _ => fail Stop { code: 1, text: "two pages have the same address" }
@@ -87,7 +107,8 @@ priv fn child(o: ServeOptions, me: str, token: str, home: str, n: u64) -> std.sy
     for a in ["runner", "--server", "http://127.0.0.1:${o.port}", "--name", "runner-$n", "--home", home.clone()] { std.sys.arg(mut cmd, a) }
     if o.local { std.sys.arg(mut cmd, "--local") }
     if o.allow_host { std.sys.arg(mut cmd, "--allow-host") }
-    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN"]
+    if o.block_lan { std.sys.arg(mut cmd, "--block-lan") }
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN" && v.0 != "BUILDYARD_KEY"]
     env.push("BUILDYARD_TOKEN=$token")
     cmd.env = .Some(move env)
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail io(e) }
@@ -107,6 +128,6 @@ priv fn work(o: WorkOptions) -> u8 needs { std.sys.Host } fails { Stop } {
     if !yard.runner.is_safe(o.server) { fail Stop { code: 2, text: "--server must begin with https://, because the token is sent to it" } }
     let name = if o.name != "" { o.name.clone() } else { std.sys.Env.hostname() ?? "runner" }
     let home = if o.home != "" { o.home.clone() } else { "${state_folder()?}/runner/${yard.run.short_hash("${o.server} $name")}" }
-    yard.runner.work(yard.runner.Options { link: yard.runner.Link { server: o.server.clone(), token: token.clone() }, name, home, allow_host: o.allow_host, local: o.local, version: VERSION }) catch { e => fail io(e) }
+    yard.runner.work(yard.runner.Options { link: yard.runner.Link { server: o.server.clone(), token: token.clone() }, name, home, allow_host: o.allow_host, block_lan: o.block_lan, local: o.local, version: VERSION }) catch { e => fail io(e) }
     0
 }

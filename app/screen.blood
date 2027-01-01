@@ -36,14 +36,10 @@ priv fn padded(s: str, width: u64) -> str {
     out
 }
 
-priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
-
 /// `4.2 s`, `0:42`, or `1:02:03` from an hour on.
 pub fn clock_text(ms: u64) -> str {
     if ms < 10_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
-    let s = (ms + 500) / 1000
-    if s >= 3600 { return "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" }
-    "${s / 60}:${two(s % 60)}"
+    yard.core.clock((ms + 500) / 1000)
 }
 
 priv fn result_name(s: yard.core.State) -> str {

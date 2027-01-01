@@ -55,6 +55,7 @@ steps:
     run: blood build server.main --release
     depends_on: [test]
     memory: 4g
+    disk: 40g
     outputs: [dist]
   - key: deploy
     run: fly deploy
@@ -398,8 +399,11 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 - **Commits and branches:** server and runner both check them (40 hex digits, a valid branch name), so that Git cannot take one for an option.
 - **Steps on the host** do not get the token of the runner. They have no sandbox, so only allow them for repositories you trust.
 - **Log of a step:** over 1 GiB of output ends it.
-- **Not limited yet:** the disk space of a container, and its access to the network. On a cloud machine, block its metadata address for containers. Webhook secrets are in the database as plain text. 30 wrong logins in 15 minutes lock the login for everyone.
-- **Passwords:** `packages/web/accounts.blood`. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited per address and overall. The first user is made with `buildyard user add`, never on an open page.
+- **Disk space:** each step has a limit, `disk`, 20 GiB unless the file says otherwise, for its code, caches and everything it writes. The runner asks Docker every 10 seconds or less often, so a fast step can go over it for a moment.
+- **Private addresses:** with `--block-lan`, steps run in the Docker network `buildyard`, and rules in the firewall of the machine refuse private, shared and metadata addresses and the machine itself. Only the DNS servers of Docker stay reachable, on port 53. If the rules cannot be made, no step runs. Use it for every runner on a server. Without it, steps reach whatever the machine reaches.
+- **Key of the server:** secrets that it must read again are encrypted with AES-256-GCM. The key is `BUILDYARD_KEY`, or the file `key` in the data folder, which the first start makes. Keep it apart from backups of the database: without it, the secrets do not open.
+- **Wrong passwords:** five in 15 minutes for each browser that has logged in before, known by a signed cookie, and five for each name from all others, which share a limit of 30. Strangers can therefore keep new browsers out for a while, but nobody who has logged in before.
+- **Passwords:** `packages/web/accounts.blood`. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited, see Wrong passwords. The first user is made with `buildyard user add`, never on an open page.
 - **Authorization:** every user is an administrator. Token scopes: `read`, `build`, `runner:<queue>`; there is no administrator token. Changes to users, tokens, pipelines, environments, secrets and outgoing webhooks require a browser session and a CSRF token, or `buildyard user add` on the server machine. `bl.auth.require_scope` accepts a browser session for any scope, so `/mcp` and runner routes require a Bearer token first. Approval and administration routes do the opposite and refuse every Bearer token.
 - **Secrets:** AES-256-GCM with a new nonce for each write; purpose, pipeline, environment and name as additional data; `BUILDYARD_KEY` outside the database. Values are write-only and sent only with the claim of a step that names them.
 - **Masking:** exact values, also across chunks. This prevents accidents, not intent.

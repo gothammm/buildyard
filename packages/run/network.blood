@@ -1,0 +1,50 @@
+/// The network for steps that must not reach private addresses. The firewall of the machine with Docker keeps it, so a step cannot change it.
+namespace yard.run
+
+pub const LAN_NETWORK: str = "buildyard"
+const BRIDGE: str = "buildyard0"
+/// It only brings `nsenter`, to use the `iptables` that Docker itself uses.
+const HELPER: str = "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+/// Private and local networks, Tailscale and other shared ranges, metadata of cloud machines, and multicast.
+const PRIVATE: [str; 9] = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "168.63.129.16/32", "224.0.0.0/3"]
+
+/// Makes the network and its rules, or brings them up to date, and gives the DNS servers that steps may ask. It changes the firewall of
+/// the machine, but only for this network.
+pub fn block_lan() -> Vec<str> needs { std.sys.Process } fails { SourceError } {
+    let servers = dns_servers(output_of("docker", ["run", "--rm", HELPER, "cat", "/etc/resolv.conf"], "")?)
+    if servers.is_empty() { fail .Failed { said: "Docker has no DNS server with an IPv4 address" } }
+    let known = output_of("docker", ["network", "inspect", LAN_NETWORK], "") catch { _ => "" }
+    if known == "" {
+        // Another runner can be faster, so only the second look counts.
+        let _ = output_of("docker", ["network", "create", "--driver", "bridge", "--ipv6=false", "--opt", "com.docker.network.bridge.name=$BRIDGE", "--opt", "com.docker.network.bridge.enable_icc=false", LAN_NETWORK], "") catch { _ => "" }
+        let _ = output_of("docker", ["network", "inspect", LAN_NETWORK], "")?
+    }
+    let _ = output_of("docker", ["run", "--rm", "--privileged", "--pid=host", "--network=host", HELPER, "nsenter", "-t", "1", "-m", "-n", "--", "sh", "-c", firewall(servers)], "")?
+    servers
+}
+
+/// The IPv4 addresses after `nameserver`.
+pub fn dns_servers(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in file.lines() {
+        let at = (std.text.strip_prefix(line.trim(), "nameserver ") ?? "").trim()
+        let parts = at.split(".")
+        let good = parts.len() == 4
+        for p in parts { if p.len() > 3 || (std.num.parse_u64(p) ?? 256) > 255 { good = false } }
+        if good { out.push(at.clone()) }
+    }
+    out
+}
+
+/// A script that replaces both chains at once, so that there is no moment without rules.
+pub fn firewall(servers: [str]) -> str {
+    let dns = ""
+    for chain in ["BUILDYARD", "BUILDYARD-HOST"] { for s in servers { for p in ["udp", "tcp"] { dns.push("-A $chain -d $s/32 -p $p --dport 53 -j ACCEPT\n") } } }
+    let rules = "*filter\n:BUILDYARD - [0:0]\n:BUILDYARD-HOST - [0:0]\n$dns"
+    for net in PRIVATE { rules.push("-A BUILDYARD -d $net -j REJECT\n") }
+    rules.push("-A BUILDYARD-HOST -j REJECT\nCOMMIT\n")
+    let s = "set -e\nprintf %s ${quoted(rules)} | iptables-restore -w --noflush\n"
+    // What goes through the machine, and what goes to the machine itself.
+    for p in [("DOCKER-USER", "BUILDYARD"), ("INPUT", "BUILDYARD-HOST")] { s.push("iptables -w -C ${p.0} -i $BRIDGE -j ${p.1} 2>/dev/null || iptables -w -I ${p.0} -i $BRIDGE -j ${p.1}\n") }
+    s
+}

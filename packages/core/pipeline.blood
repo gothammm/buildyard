@@ -26,6 +26,8 @@ pub struct Step {
     pub system: Option<str>
     pub timeout_minutes: u64
     pub memory_mib: u64
+    /// For what the step writes, with its code and caches.
+    pub disk_mib: u64
     pub cpus: u64
     pub network: bool
     pub on_host: bool

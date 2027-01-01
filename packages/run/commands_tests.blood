@@ -5,7 +5,7 @@ priv fn step(more: str) -> yard.core.Step fails { yard.core.Invalid } {
 }
 
 test "the sandbox has the limits and no more rights than it needs" {
-    let a = create_args(step("    memory: 1g\n    network: none\n    env: {A: \"b c\"}\n")?, "n", "p", .DockerGvisor, [Mount { volume: "v", path: "/root/.npm" }])
+    let a = create_args(step("    memory: 1g\n    network: none\n    env: {A: \"b c\"}\n")?, "n", "p", .DockerGvisor, [Mount { volume: "v", path: "/root/.npm" }], true)
     for part in ["--memory=1024m", "--memory-swap=1024m", "--cpus=2", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--runtime=runsc", "A=b c", "v:/root/.npm"] { assert a.contains(part) }
     assert !a.contains("--privileged")
     assert a[a.len() - 2] == "alpine"
@@ -13,8 +13,9 @@ test "the sandbox has the limits and no more rights than it needs" {
 
 test "secrets are only in the script" {
     let s = step("")?
-    assert !std.text.join(create_args(s, "n", "p", .Docker, []), " ").contains("hunter2")
-    let text = script(s, "/work", "/buildyard", [("TOKEN", "hunter2'x")])
+    assert !std.text.join(create_args(s, "n", "p", .Docker, [], true), " ").contains("hunter2")
+    let text = script(s, "/work", "/buildyard", [("TOKEN", "hunter2'x")], ["192.168.1.1"])
+    assert text.contains("> /etc/resolv.conf\n")
     assert text.contains("export TOKEN='hunter2'\\''x'\n")
     assert text.contains("printf %s 2 > '/buildyard/at'\nprintf '%s\\n' '$$ make'\nmake\n")
     assert masked("a hunter2'x b", [("TOKEN", "hunter2'x")]) == "a [TOKEN] b"
@@ -41,4 +42,17 @@ test "the file of an environment" {
 test "volumes of two steps differ" {
     assert volume_name("p", "a", "/x") != volume_name("p", "b", "/x")
     assert short_hash("x").len() == 12
+}
+
+test "steps without private addresses" {
+    assert create_args(step("")?, "n", "p", .Docker, [], true).contains("--network=buildyard")
+    assert !create_args(step("")?, "n", "p", .Docker, [], false).contains("--network=buildyard")
+    assert dns_servers("# x\nnameserver 192.168.5.2\nnameserver fd00::1\nnameserver 1.1.1.1; rm\nsearch a\n") == ["192.168.5.2"]
+    let f = firewall(["192.168.5.2"])
+    for part in ["-A BUILDYARD -d 169.254.0.0/16 -j REJECT", "-A BUILDYARD -d 192.168.5.2/32 -p udp --dport 53 -j ACCEPT", "-A BUILDYARD-HOST -j REJECT"] { assert f.contains(part) }
+}
+
+test "the disk space of a step" {
+    assert bytes_of("0B") == 0 && bytes_of("31.5MB") == 31_500_000 && bytes_of("1.234GB") == 1_234_000_000 && bytes_of("12kB") == 12_000 && bytes_of("x") == 0
+    assert used_by("a", "c b v2 1MB (virtual 2MB)\nc a v1,v3 1kB (virtual 5GB)\nv v1 2kB\nv v2 9GB\nv v3 1B\n") == 3_001
 }

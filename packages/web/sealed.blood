@@ -1,0 +1,52 @@
+/// Secrets that the server must read again, encrypted with a key that is not in the database.
+namespace yard.web
+
+/// `purpose` belongs to the secret: moved to another place in the database, it does not open.
+pub fn seal(key: str, purpose: str, text: str) -> str needs { std.sys.Random } fails { bl.Fail } {
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail bl.Fail.Internal }
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key_bytes(key)?, nonce, std.bytes.of_str(purpose), std.bytes.of_str(text), mut out) catch { _ => fail bl.Fail.Internal }
+    "v1.${std.enc.hex_str(nonce)}.${std.enc.hex_str(out.view_of())}"
+}
+
+pub fn unseal(key: str, purpose: str, sealed: str) -> str fails { bl.Fail } {
+    let parts = sealed.split(".")
+    if parts.len() != 3 || parts[0] != "v1" { fail bl.Fail.Internal }
+    let nonce = std.enc.hex_decode_vec(parts[1]) catch { _ => fail bl.Fail.Internal }
+    let data = std.enc.hex_decode_vec(parts[2]) catch { _ => fail bl.Fail.Internal }
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key_bytes(key)?, nonce, std.bytes.of_str(purpose), data, mut out) catch { _ => fail bl.Fail.Internal }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn key_bytes(key: str) -> Vec<u8> fails { bl.Fail } { std.enc.hex_decode_vec(key) catch { _ => fail bl.Fail.Internal } }
+
+/// The webhook secret of a pipeline.
+pub fn hook_secret(key: str, p: Pipeline) -> str fails { bl.Fail } { unseal(key, "hook:${p.slug}", p.hook)? }
+
+/// Encrypts webhook secrets of version 0.1.0, which were plain text. `false` if the key is not the one of this database.
+pub fn fits(key: str) -> bool needs { sql.Db, bl.Log, std.sys.Random } fails { bl.Fail } {
+    let plain = false
+    for p in pipelines()? {
+        if is_secret(p.hook) {
+            plain = true
+            let _ = change("UPDATE pipelines SET hook = ? WHERE id = ?", [sql.text(seal(key, "hook:${p.slug}", p.hook)?), sql.int(p.id)])?
+        } else if (try hook_secret(key, p)) is .Err(_) { return false }
+    }
+    // Without it, the old text would stay in free pages of the file.
+    if plain { let _ = change("VACUUM", [])? }
+    true
+}
+
+/// Shows that a browser has logged in as this person before, so that wrong passwords of strangers do not lock it out. It opens nothing.
+pub fn device_mark(key: str, name: str) -> str needs { std.sys.Random } fails { bl.Fail } {
+    let id = secret()?
+    "$id${std.enc.hex_32(std.crypto.hmac_sha256(key_bytes(key)?, std.bytes.of_str("device:$name:$id")))}"
+}
+
+/// The id in a mark of this server for this person, or an empty text.
+pub fn device_of(key: str, name: str, mark: str) -> str fails { bl.Fail } {
+    if !yard.core.is_hex(mark, 128) { return "" }
+    let tag = std.enc.hex_decode_vec(mark[64..]) catch { _ => return "" }
+    if std.crypto.hmac_sha256_verify(key_bytes(key)?, std.bytes.of_str("device:$name:${mark[0..64]}"), tag) { mark[0..64].clone() } else { "" }
+}

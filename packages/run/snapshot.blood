@@ -5,6 +5,8 @@ pub struct Source { pub root: str, pub branch: str, pub commit: str }
 
 pub enum SourceError { NotGit { folder: str }, Failed { said: str } }
 
+pub fn SourceError.said(e: SourceError) -> str { match e { .Failed { said } => said.clone(), .NotGit { folder } => "$folder is not in a Git repository" } }
+
 /// Runs a program in `folder` and returns its output.
 pub fn output_of(program: str, args: [str], folder: str) -> str needs { std.sys.Process } fails { SourceError } {
     let cmd = std.sys.command(program)

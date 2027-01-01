@@ -7,6 +7,8 @@ pub struct Options {
     /// The folder for mirrors, code and logs of this runner alone.
     pub home: str
     pub allow_host: bool
+    /// Steps cannot reach private addresses. Without that protection, no step runs.
+    pub block_lan: bool = false
     /// The server is on this computer, and a repository can be a folder of it.
     pub local: bool
     pub version: str
@@ -19,13 +21,18 @@ priv fn say(o: Options, text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprin
 /// Runs until it is stopped. Without a job, a signal ends the program at once.
 pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${o.home}/repositories")?
-    let docker = yard.run.docker()
+    let (docker, blocked) = look(o)
     let looked = std.sys.Clock.now()
-    say(o, "ready, ${match docker { .Some(d) => if d.0 == .DockerGvisor { "steps run in gVisor" } else { "steps run in Docker without gVisor" }, .None => "Docker is not running, so no steps can run" }}")
+    say(o, "ready, ${match docker { .Some(d) => if d.0 == .DockerGvisor { "steps run in gVisor" } else { "steps run in Docker without gVisor" }, .None => "no steps can run without Docker" }}${if blocked.is_some() { ", without private addresses" } else { "" }}")
     let quiet = false
     let claim = new_claim()
     loop {
-        if docker.is_none() && std.sys.Clock.now() - looked > 30 * SECOND { docker = yard.run.docker(); looked = std.sys.Clock.now() }
+        if docker.is_none() && std.sys.Clock.now() - looked > 30 * SECOND {
+            let again = look(o)
+            docker = again.0.clone()
+            blocked = again.1.clone()
+            looked = std.sys.Clock.now()
+        }
         let system = match docker { .Some(d) => d.1.replace("aarch64", "arm64").replace("x86_64", "amd64"), .None => "" }
         let isolation = match docker { .Some(d) => if d.0 == .DockerGvisor { "gvisor" } else { "container" }, .None => "none" }
         match post(o.link, "/api/runner/claim", "", yard.core.ClaimAsk { claim: claim.clone(), name: o.name.clone(), isolation, system, host: o.allow_host, version: o.version.clone() }) {
@@ -35,7 +42,7 @@ pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
                 if status == 200 {
                     if (try std.json.decode<yard.core.ClaimAnswer>(std.sys.decode_utf8_lossy(body))) is .Ok(w) {
                         say(o, "${w.project} #${w.number}, job ${w.job}")
-                        let stop = one(o, w, claim, match docker { .Some(d) => .Some(d.0), .None => .None })
+                        let stop = one(o, w, claim, match docker { .Some(d) => .Some(d.0), .None => .None }, blocked)
                         claim = new_claim()
                         if stop { return }
                         continue
@@ -48,14 +55,27 @@ pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
     }
 }
 
+/// Docker on this machine, and the DNS servers for steps that cannot reach private addresses.
+priv fn look(o: Options) -> (Option<(yard.run.Runtime, str)>, Option<Vec<str>>) needs { Uses } {
+    let docker = yard.run.docker()
+    if docker.is_none() || !o.block_lan { return (docker, .None) }
+    match try yard.run.block_lan() {
+        .Ok(servers) => (docker, .Some(servers.clone()))
+        .Err(e) => {
+            say(o, "could not block private addresses: ${e.said()}")
+            (.None, .None)
+        }
+    }
+}
+
 priv fn new_claim() -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(32) ?? []) }
 
 /// Does one job and reports its end. `true` if the runner itself was asked to stop.
-priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<yard.run.Runtime>) -> bool needs { Uses } {
+priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) -> bool needs { Uses } {
     let folder = "${o.home}/job-${w.job}"
     std.sys.Fs.remove_tree(folder) ?? ()
     let (end, stop) = provide { ToServer(o.link, w.job, lease) } {
-        let r = if w.kind == "plan" { plan(o, w, lease, folder) } else { command(o, w, lease, folder, runtime) }
+        let r = if w.kind == "plan" { plan(o, w, lease, folder) } else { command(o, w, lease, folder, runtime, blocked) }
         let (out, kept) = Report.close()
         // Lines after the gap moved up.
         if r.0.error_line > kept { r.0.error_line = std.num.max(r.0.error_line - out + if out > 0 { 1 } else { 0 }, 0) }
@@ -208,7 +228,7 @@ priv fn fetch(o: Options, w: yard.core.ClaimAnswer, lease: str, from: i64, file:
     std.sys.Fs.write(file, all) catch { x => fail .RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" } }
 }
 
-priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, runtime: Option<yard.run.Runtime>) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
+priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
     let begun = std.sys.Clock.now()
     let parsed = try yard.core.parse(w.definition)
     let .Ok(all) = parsed else { return (yard.core.Finished.failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }), false) }
@@ -233,7 +253,7 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     let p = yard.core.Pipeline { concurrency: 1, steps: [step] }
     let prepared = (std.sys.Clock.now() - begun) / 1_000_000
     let states: Vec<yard.core.State> = [.Waiting]
-    let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [], inputs }, mut states)
+    let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [], inputs, blocked: blocked.clone() }, mut states)
     let .Ok(reports) = made else { return (yard.core.Finished.failed(.RunnerError { said: "The runner could not start the step." }), false) }
     let r = reports[0].clone()
     let out = yard.core.Finished { result: "passed", prepare_ms: (prepared + r.prepare_ms).to_i64(), run_ms: r.run_ms.to_i64() }

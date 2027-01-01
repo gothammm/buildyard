@@ -1,7 +1,7 @@
 /// The program `buildyard`: reads the command line, asks the other packages to do the work, and prints.
 namespace buildyard
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 const FILE: str = ".buildyard/pipeline.yml"
 
 /// Ends the program early, with a sentence.
@@ -135,10 +135,12 @@ priv fn run(o: RunOptions) -> u8 needs { std.sys.Host } fails { Stop } {
     }
     defer { std.sys.Fs.remove_tree(code) ?? () }
     let found = yard.run.docker()
+    let blocked: Option<Vec<str>> = .None
+    if o.block_lan && found.is_some() { blocked = .Some(yard.run.block_lan() catch { e => fail Stop { code: 1, text: "could not block private addresses: ${e.said()}" } }) }
     let plan = yard.run.Plan {
         code: code.clone(), folder: folder.clone(), project, id
         runtime: match found { .Some(f) => .Some(f.0), .None => .None }
-        allow_host: o.allow_host, cached: !o.no_cache, environments: move environments
+        allow_host: o.allow_host, cached: !o.no_cache, environments: move environments, blocked
     }
     let width: u64 = 0
     for st in p.steps { width = std.num.max(width, st.key.len()) }

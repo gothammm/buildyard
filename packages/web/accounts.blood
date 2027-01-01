@@ -66,16 +66,18 @@ priv struct Number { n: i64 }
 
 priv fn count(s: str, params: [sql.Val]) -> i64 needs { sql.Db, bl.Log } fails { bl.Fail } { one_of<Number>(s, params)?.n }
 
-/// A new session, or 401. After five wrong passwords for a name, or 30 in total, in 15 minutes it is a 429: each try costs 19 MiB and time.
-pub fn log_in(name: str, password: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+/// A new session, or 401. After five wrong passwords in 15 minutes it is a 429, counted for each browser that has logged in before, and
+/// for each name from all others, which also share a limit of 30: each try costs 19 MiB and time. `device` is from `device_of`.
+pub fn log_in(name: str, password: str, device: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let now = now_ms()
     let _ = change("DELETE FROM refused WHERE at_ms < ?", [sql.int(now - 900_000)])?
-    if count("SELECT count(*) AS n FROM refused WHERE name = ?", [sql.text(name)])? >= 5 || count("SELECT count(*) AS n FROM refused", [])? >= 30 { fail .TooManyRequests }
+    let who = if device != "" { "device:$device" } else { "name:$name" }
+    if count("SELECT count(*) AS n FROM refused WHERE name = ?", [sql.text(who)])? >= 5 || (device == "" && count("SELECT count(*) AS n FROM refused WHERE name LIKE 'name:%'", [])? >= 30) { fail .TooManyRequests }
     let found = row_of<User>("SELECT id, name, password FROM users WHERE name = ?", [sql.text(name)])?
     // An unknown name takes as long as a wrong password.
     let good = match found { .Some(u) => matches(password, u.password), .None => { let _ = matches(password, "argon2id$$$MEMORY_KIB$$$PASSES$$00000000000000000000000000000000$$00"); false } }
     if !good {
-        let _ = change("INSERT INTO refused (at_ms, name) VALUES (?, ?)", [sql.int(now), sql.text(name)])?
+        let _ = change("INSERT INTO refused (at_ms, name) VALUES (?, ?)", [sql.int(now), sql.text(who)])?
         fail .Unauthorized
     }
     let .Some(u) = found else { fail .Unauthorized }

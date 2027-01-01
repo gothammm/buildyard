@@ -18,6 +18,8 @@ pub struct Plan {
     pub environments: Vec<(str, Vec<(str, str)>)>
     /// Folders with the outputs of steps that ran on other machines. Their files go over the code.
     pub inputs: Vec<str> = []
+    /// With the DNS servers from `block_lan`, steps cannot reach private addresses.
+    pub blocked: Option<Vec<str>> = .None
 }
 
 /// What happens in a run, for whoever shows it.
@@ -56,6 +58,10 @@ priv struct Job {
     tasks: Vec<Task>
     now: Task
     child: Option<std.sys.IoChild>
+    /// Asks Docker how much disk space the step uses.
+    measure: Option<std.sys.IoChild> = .None
+    measure_started: u64 = 0
+    measure_next: u64 = 0
     started: u64
     run_started: u64 = 0
     run_ended: u64 = 0
@@ -169,10 +175,11 @@ priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64) -> Result<Job, yard.cor
     let control = if step.on_host { folder.clone() } else { "/buildyard" }
     try {
         std.sys.Fs.make_dir_all(folder)?
+        let dns: Vec<str> = if step.on_host || !step.network { Vec.new() } else { plan.blocked.clone() ?? Vec.new() }
         // Only the owner can read it: secrets are in it.
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/step.sh"), .Truncate, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, script(step, work, control, secrets))?
+        std.sys.Fs.write_all(fd, script(step, work, control, secrets, dns))?
     } catch { e => return .Err(.RunnerError { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" }) }
     .Ok(Job { step: i, name: "buildyard-${plan.id}-${step.key}", folder, tasks, now: .Begin, child: .None, started: std.sys.Clock.now() })
 }
@@ -187,7 +194,7 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
         .Begin => []
         .HasImage => ["image", "inspect", "--format", "{{.Id}}", image]
         .Pull => ["pull", "--quiet", image]
-        .Create => create_args(step, j.name, plan.project, plan.runtime ?? .Docker, mounts_of(plan, step))
+        .Create => create_args(step, j.name, plan.project, plan.runtime ?? .Docker, mounts_of(plan, step), plan.blocked.is_some())
         .CopyCode => if step.on_host { program = "cp"; ["-R", plan.code.clone(), "${j.folder}/work"] } else { ["cp", "--quiet", "${plan.code}/.", "${j.name}:/work"] }
         .CopyScript => ["cp", "--quiet", "${j.folder}/step.sh", "${j.name}:/buildyard/step.sh"]
         .CopyIn { folder } => if step.on_host { program = "cp"; ["-R", "$folder/.", "${j.folder}/work"] } else { ["cp", "--quiet", "$folder/.", "${j.name}:/work"] }
@@ -205,7 +212,7 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
     if j.now == .Run && step.on_host {
-        let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN"]
+        let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if !v.0.starts_with("BUILDYARD_")]
         env.push("CI=true")
         for e in step.env { env.push("${e.0}=${e.1}") }
         cmd.env = .Some(move env)
@@ -213,8 +220,8 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
     let to = if j.now == .Run { j.log() } else { "${j.folder}/said" }
     // Nothing of the program before may be left in it.
     std.sys.Fs.write(to, [])?
-    if j.now == .Run { j.run_started = std.sys.Clock.now() }
-    hold(mut j, std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: to, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?)
+    if j.now == .Run { j.run_started = std.sys.Clock.now(); j.measure_next = j.run_started + 5 * SECOND }
+    hold(mut j.child, std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: to, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?)
     true
 }
 
@@ -231,9 +238,9 @@ priv fn has_link(folder: str, path: str) -> bool needs { std.sys.Fs } fails { st
     false
 }
 
-/// Keeps the program that runs now. There is never another one at the same time.
-priv fn hold(mut j: Job, move c: std.sys.IoChild) needs { std.sys.Process } {
-    let before = std.mem.replace(mut j.child, .Some(move c))
+/// Keeps a program that runs. There is never another one in the same place.
+priv fn hold(mut place: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let before = std.mem.replace(mut place, .Some(move c))
     match move before { .Some(old) => std.sys.IoChild.abort(move old), .None => {} }
 }
 
@@ -252,12 +259,13 @@ priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.
     if std.mem.take(mut j.child) is .Some(c) {
         let running = move c
         exit = running.try_wait() ?? .Some(.Unknown)
-        if exit.is_some() { let _ = std.sys.IoChild.wait(move running) ?? .Unknown } else { hold(mut j, move running) }
+        if exit.is_some() { let _ = std.sys.IoChild.wait(move running) ?? .Unknown } else { hold(mut j.child, move running) }
     }
     if j.now == .Run {
         show_lines(mut j, secrets, exit.is_some())?
         let minutes = step.timeout_minutes
         if exit.is_none() && j.stopped.is_none() && std.sys.Clock.now() - j.run_started > minutes * 60 * SECOND { j.cause = .Some(.Timeout { minutes }); stop(mut j, step) }
+        if exit.is_none() && !step.on_host && j.stopped.is_none() { measure(mut j, step)? }
         // The output is in a file of this machine until the step is over.
         if exit.is_none() && j.stopped.is_none() && j.read > MAX_LOG_MIB * 1_048_576 { j.cause = .Some(.LogTooLong { limit_mib: MAX_LOG_MIB }); stop(mut j, step) }
         if exit.is_none() && j.stopped is .Some(at) && std.sys.Clock.now() - at > 20 * SECOND { kill(j, step) }
@@ -288,6 +296,27 @@ priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.
         .FindCommand | .Remove => {}
     }
     next(plan, step, mut j)?
+}
+
+/// Stops the step when it uses too much disk space. Docker adds up files for that, so a slow answer makes the next question later.
+priv fn measure(mut j: Job, step: yard.core.Step) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let file = "${j.folder}/size"
+    if std.mem.take(mut j.measure) is .Some(c) {
+        let running = move c
+        if (running.try_wait() ?? .Some(.Unknown)).is_none() { hold(mut j.measure, move running); return }
+        let _ = std.sys.IoChild.wait(move running) ?? .Unknown
+        j.measure_next = now + std.num.max(10 * SECOND, 20 * (now - j.measure_started))
+        let used = used_by(j.name, std.sys.Fs.read_text(file) ?? "") / 1_048_576
+        if used > step.disk_mib { j.cause = .Some(.DiskLimit { used_mib: used, limit_mib: step.disk_mib }); stop(mut j, step) }
+        return
+    }
+    if now < j.measure_next { return }
+    j.measure_started = now
+    std.sys.Fs.write(file, [])?
+    let cmd = std.sys.command("docker")
+    for a in ["system", "df", "--verbose", "--format", SIZES] { std.sys.arg(mut cmd, a) }
+    hold(mut j.measure, std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: file, append: true }, stderr: .Null, own_group: true, reset_sigpipe: true })?)
 }
 
 /// Ends the way through the step early. What was made is still removed.
@@ -375,8 +404,9 @@ priv fn Job.line(mut j: Job, bytes: [u8], secrets: Vec<(str, str)>) needs { View
 }
 
 priv fn end(move j: Job) needs { std.sys.Process } {
-    let Job { child, .. } = move j
+    let Job { child, measure, .. } = move j
     match move child { .Some(c) => std.sys.IoChild.abort(move c), .None => {} }
+    match move measure { .Some(c) => std.sys.IoChild.abort(move c), .None => {} }
 }
 
 /// What is known about a step that is over. Its log is kept without secrets.
@@ -401,6 +431,7 @@ priv fn finish(move j: Job, step: yard.core.Step, state: yard.core.State, secret
     }
     std.sys.Fs.remove("${j.folder}/step.sh") ?? ()
     std.sys.Fs.remove("${j.folder}/said") ?? ()
+    std.sys.Fs.remove("${j.folder}/size") ?? ()
     std.sys.Fs.remove_tree("${j.folder}/work") ?? ()
     end(move j)
     r

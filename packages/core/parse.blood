@@ -1,9 +1,9 @@
 namespace yard.core
 
 const TOP_KEYS: [str; 5] = ["concurrency", "image", "env", "isolation", "steps"]
-const STEP_KEYS: [str; 21] = [
+const STEP_KEYS: [str; 22] = [
     "key", "label", "run", "image", "depends_on", "env", "soft_fail", "branches", "environment", "secrets", "approval",
-    "queue", "system", "timeout", "memory", "cpus", "network", "sandbox", "isolation", "outputs", "cache"
+    "queue", "system", "timeout", "memory", "disk", "cpus", "network", "sandbox", "isolation", "outputs", "cache"
 ]
 
 /// Reads a file, and collects every mistake instead of stopping at the first.
@@ -204,6 +204,11 @@ priv fn Reader.step(mut r: Reader, s: yaml.NodeId, i: u64, image: Option<str>, e
     if r.text(s, "memory", r.lines.step_key(i, "memory")) is .Some(m) {
         if mebibytes(m) is .Some(n) { memory = n } else { r.wrong(r.lines.step_key(i, "memory"), "memory must be such as 512m or 4g") }
     }
+    let disk: u64 = 20_480
+    if r.text(s, "disk", r.lines.step_key(i, "disk")) is .Some(m) {
+        if mebibytes(m) is .Some(n) { disk = n } else { r.wrong(r.lines.step_key(i, "disk"), "disk must be such as 500m or 40g") }
+    }
+    if on_host && r.doc.get(s, "disk").is_some() { r.wrong(r.lines.step_key(i, "disk"), "a step with sandbox: host has no limit for disk") }
     let network = match r.text(s, "network", r.lines.step_key(i, "network")) {
         .None | .Some("full") => true
         .Some("none") => false
@@ -232,6 +237,7 @@ priv fn Reader.step(mut r: Reader, s: yaml.NodeId, i: u64, image: Option<str>, e
         system: r.text(s, "system", r.lines.step_key(i, "system"))
         timeout_minutes: r.number(s, "timeout", r.lines.step_key(i, "timeout"), 1, 1440) ?? 60
         memory_mib: memory
+        disk_mib: disk
         cpus: r.number(s, "cpus", r.lines.step_key(i, "cpus"), 1, 256) ?? 2
         network
         on_host

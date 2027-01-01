@@ -6,6 +6,8 @@ priv const HOST: str = "localhost:8190"
 priv const KEY: str = "correct horse battery"
 priv const FILE: str = "concurrency: 2\nimage: alpine\nsteps:\n  - key: build\n    run: make\n    depends_on: []\n  - key: test\n    run: make test\n    depends_on: [build]\n  - key: lint\n    run: make lint\n    depends_on: []\n"
 
+priv const SEALING: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
 priv fn get(path: str, key: str) -> bl.Resp needs { bl.Web } { bl.Web.respond(bl.Req.get(path).with_header("host", HOST).with_header("cookie", "buildyard=$key")) }
 
 priv fn post(path: str, body: str, key: str) -> bl.Resp needs { bl.Web } {
@@ -29,7 +31,7 @@ priv fn ready() -> (Pipeline, Token) needs { sql.Db, bl.Log, std.sys.Clock, std.
     std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
     let _ = bl.db.migrate([migrations()]) catch { _ => fail bl.Fail.Internal }
     let _ = add_token("test", "default")?
-    (add_pipeline("Blood rush", "https://example.com/a.git", "main", "default")?, tokens()?[0].clone())
+    (add_pipeline("Blood rush", "https://example.com/a.git", "main", "default", SEALING)?, tokens()?[0].clone())
 }
 
 priv fn states(b: Build) -> str needs { sql.Db, bl.Log } fails { bl.Fail } { std.text.join([j.state.clone() for j in jobs(b.id)?], " ") }
@@ -43,13 +45,13 @@ priv fn send(body: str, tag: str) -> u16 needs { bl.Web } {
 }
 
 test "pages need a login, and a wrong password does not give one" {
-    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let _ = ready()?
         set_account("ada", KEY)?
         assert (get("/", "").header("location") ?? "") == "/login?back=/"
         assert get("/", "x").status == 303
         assert post("/login", "name=ada&password=wrong", "").header("set-cookie").is_none()
-        let key = log_in("ada", KEY)?
+        let key = log_in("ada", KEY, "")?
         assert get("/", key).status == 200 && get("/", key).body.contains("Blood rush")
         // Without the CSRF token, nothing changes.
         assert post("/p/blood-rush/start", "branch=main", key).status == 403
@@ -81,7 +83,7 @@ test "steps run in order, and never more than the limit" {
 }
 
 test "a runner cannot store something that Git would take for an option" {
-    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, t) = ready()?
         let _ = start(p, Start { branch: "main", source: "web" })?
         let w = got(claim(t, ask("a"))?)?
@@ -106,7 +108,7 @@ test "a failed step skips what waits for it, and cancel ends the rest" {
 }
 
 test "only the runner with the lease can change a job" {
-    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, t) = ready()?
         let b = planned_build(p, t)?
         let key = add_token("other", "default")?
@@ -118,10 +120,10 @@ test "only the runner with the lease can change a job" {
 }
 
 test "a webhook needs its signature and starts one build for each delivery" {
-    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, _) = ready()?
         let body = "{\"ref\":\"refs/heads/main\",\"after\":\"${std.text.repeat("a", 40)}\",\"head_commit\":{\"message\":\"Hi\",\"author\":{\"name\":\"Ada\"}}}"
-        let sign = std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(p.hook), std.bytes.of_str(body)))
+        let sign = std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(hook_secret(SEALING, p)?), std.bytes.of_str(body)))
         assert send(body, std.text.repeat("0", 64)) == 401
         assert send(body, sign) == 202
         assert send(body, sign) == 204
@@ -134,4 +136,31 @@ test "addresses and branches that Git could take for something else are refused"
     assert yard.core.is_branch("feature/a-1")
     for s in ["ext::sh -c id", "file:///etc", "--upload-pack=x", "http://a/b", "https://u:p@a/b"] { assert !is_repo(s, true) }
     assert is_repo("/work/a", true) && !is_repo("/work/a", false) && is_repo("git@example.com:a/b.git", false)
+}
+
+test "a stranger cannot lock out a browser that has logged in before" {
+    provide { World } {
+        let _ = ready()?
+        set_account("ada", KEY)?
+        let device = device_of(SEALING, "ada", device_mark(SEALING, "ada")?)?
+        assert device != "" && device_of(SEALING, "bob", device_mark(SEALING, "ada")?)? == "" && device_of(SEALING, "ada", std.text.repeat("a", 128))? == ""
+        for _ in 0..5 { assert (try log_in("ada", "wrong", "")) is .Err(.Unauthorized) }
+        assert (try log_in("ada", KEY, "")) is .Err(.TooManyRequests)
+        assert is_secret(log_in("ada", KEY, device)?)
+        for _ in 0..5 { assert (try log_in("ada", "wrong", device)) is .Err(.Unauthorized) }
+        assert (try log_in("ada", KEY, device)) is .Err(.TooManyRequests)
+    }
+}
+
+test "webhook secrets are encrypted, and only for their place and key" {
+    provide { World } {
+        let (p, _) = ready()?
+        assert !is_secret(p.hook) && is_secret(hook_secret(SEALING, p)?)
+        assert (try unseal(SEALING, "hook:other", p.hook)) is .Err(_)
+        assert fits(SEALING)? && !fits(std.text.repeat("0", 64))?
+        // As version 0.1.0 wrote it.
+        let _ = change("UPDATE pipelines SET hook = ?", [sql.text(std.text.repeat("b", 64))])?
+        assert fits(SEALING)?
+        assert hook_secret(SEALING, got(pipeline("blood-rush")?)?)? == std.text.repeat("b", 64)
+    }
 }

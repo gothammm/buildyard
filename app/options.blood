@@ -22,10 +22,11 @@ pub struct ServeOptions {
     pub data: str = ""
     pub runners: u64 = 0
     pub allow_host: bool = false
+    pub block_lan: bool = false
 }
 
 @derive(Eq, Show)
-pub struct WorkOptions { pub server: str = "", pub name: str = "", pub home: str = "", pub local: bool = false, pub allow_host: bool = false }
+pub struct WorkOptions { pub server: str = "", pub name: str = "", pub home: str = "", pub local: bool = false, pub allow_host: bool = false, pub block_lan: bool = false }
 
 @derive(Eq, Show)
 pub struct RunOptions {
@@ -37,6 +38,7 @@ pub struct RunOptions {
     /// Name and file.
     pub environments: Vec<(str, str)> = []
     pub approved: Vec<str> = []
+    pub block_lan: bool = false
 }
 
 /// The command line cannot be understood.
@@ -60,6 +62,7 @@ Options of run:
   --environment NAME=FILE   Also run the steps of an environment, with the variables in FILE
   --approve STEP            Run a step that needs approval
   --allow-host              Allow steps with sandbox: host to run on this machine
+  --block-lan               Steps cannot reach private addresses, such as your local network. Adds rules to the firewall
   --json                    Print events as lines of JSON
 
 Options of local and serve:
@@ -69,12 +72,14 @@ Options of local and serve:
   --data FOLDER             The folder of the database, logs and outputs
   --runners N               How many runners to start with the server
   --allow-host              Allow steps with sandbox: host on those runners
+  --block-lan               Steps cannot reach private addresses, such as your local network. Adds rules to the firewall
 
 Options of runner:
   --server URL              The address of the server
   --name NAME               The name of this runner, the name of the computer if you leave it out
   --home FOLDER             The folder for code and repositories
   --allow-host              Allow steps with sandbox: host to run on this machine
+  --block-lan               Steps cannot reach private addresses, such as your local network. Adds rules to the firewall
 
 Options of user add:
   --data FOLDER             The folder of the database
@@ -124,6 +129,7 @@ priv fn read_serve(args: [str], local: bool) -> ServeOptions fails { Usage } {
     while i < args.len {
         match args[i] {
             "--allow-host" => o.allow_host = true
+            "--block-lan" => o.block_lan = true
             "--url" => { o.url = value_of(args, mut i)?; if !(o.url.starts_with("https://") || o.url.starts_with("http://")) || o.url.ends_with("/") { fail Usage { text: "--url must be like https://ci.example.com" } } }
             "--data" => o.data = value_of(args, mut i)?
             "--port" => { let n = std.num.parse_i64(value_of(args, mut i)?) ?? 0; if n < 1 || n > 65535 { fail Usage { text: "--port must be from 1 to 65535" } }; o.port = n.to_u16() }
@@ -148,6 +154,7 @@ priv fn read_work(args: [str]) -> WorkOptions fails { Usage } {
     while i < args.len {
         match args[i] {
             "--allow-host" => o.allow_host = true
+            "--block-lan" => o.block_lan = true
             // The server on this computer starts its runners with it.
             "--local" => o.local = true
             "--server" => o.server = value_of(args, mut i)?
@@ -171,6 +178,7 @@ priv fn read_run(args: [str]) -> RunOptions fails { Usage } {
             "--clean" => { o.clean = true; continue }
             "--json" => { o.json = true; continue }
             "--allow-host" => { o.allow_host = true; continue }
+            "--block-lan" => { o.block_lan = true; continue }
             "--no-cache" => { o.no_cache = true; continue }
             _ => {}
         }
