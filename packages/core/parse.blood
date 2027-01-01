@@ -1,7 +1,7 @@
 namespace yard.core
 
-const TOP_KEYS: [str; 5] = ["concurrency", "image", "env", "isolation", "steps"]
-const STEP_KEYS: [str; 22] = [
+pub const TOP_KEYS: [str; 5] = ["concurrency", "image", "env", "isolation", "steps"]
+pub const STEP_KEYS: [str; 22] = [
     "key", "label", "run", "image", "depends_on", "env", "soft_fail", "branches", "environment", "secrets", "approval",
     "queue", "system", "timeout", "memory", "disk", "cpus", "network", "sandbox", "isolation", "outputs", "cache"
 ]

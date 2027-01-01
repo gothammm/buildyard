@@ -1,0 +1,35 @@
+/// Keeps docs/PIPELINE.md true: its examples are read by the real parser.
+namespace yard.run
+
+priv fn page() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("docs/PIPELINE.md") ?? "" }
+
+test "every property has a section in the docs" {
+    let text = provide { std.sys.Host } { page() }
+    let missing: Vec<str> = []
+    for key in yard.core.TOP_KEYS { if !text.contains("\n### `$key`\n") { missing.push(key.clone()) } }
+    for key in yard.core.STEP_KEYS { if !text.contains("\n### `$key`\n") { missing.push(key.clone()) } }
+    assert missing == []
+}
+
+test "every example in the docs is valid" {
+    let parts = provide { std.sys.Host } { page() }.split("\n```yaml\n")
+    assert parts.len() > 10
+    let wrong: Vec<str> = []
+    for i in 1..parts.len() {
+        let example = parts[i].split("\n```")[0].clone()
+        // A step alone stands for a file with an image.
+        let file = if example.contains("steps:") { example.clone() } else { "image: alpine\nsteps:\n$example\n" }
+        if (try yard.core.parse(file)) is .Err(e) { wrong.push("${e.mistakes[0].text} in: $example") }
+    }
+    assert wrong == []
+}
+
+test "every failure code in the docs exists" {
+    let text = provide { std.sys.Host } { page() }
+    let step = yard.core.parse("image: a\nsteps:\n  - {key: a, run: x}\n")?.steps[0].clone()
+    let missing: Vec<str> = []
+    for c in [yard.core.cause_of(1, false, step), yard.core.cause_of(127, false, step), yard.core.cause_of(139, false, step), yard.core.cause_of(137, true, step), .Timeout { minutes: 1 }, .DiskLimit { used_mib: 1, limit_mib: 1 }, .LogTooLong { limit_mib: 1 }, .OutputMissing { path: "" }, .SecretMissing { name: "" }, .ImagePull { image: "", said: "" }, .SandboxStart { said: "" }, .SandboxDenied { said: "" }, .ConfigMissing { path: "" }, .ConfigInvalid { said: "" }, .NoRunner { queue: "" }] {
+        if !text.contains("| `${c.words().code}` |") { missing.push(c.words().code.clone()) }
+    }
+    assert missing == []
+}

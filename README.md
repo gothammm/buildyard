@@ -2,7 +2,7 @@
 
 <p align="center">Self-hosted CI/CD. Every step in a sandbox, every pipeline in view.</p>
 
-<p align="center"><b>Alpha</b> · <a href="https://gothammm.github.io/buildyard/">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
+<p align="center"><b>Alpha</b> · <a href="https://gothammm.github.io/buildyard/">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="docs/PIPELINE.md">Pipeline file</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/build-dark.png">
@@ -44,7 +44,7 @@ buildyard local                        # the pages, a server and two runners on 
 
 ## Use
 
-Describe the pipeline in your repository:
+Describe the pipeline in your repository. [Pipeline file](docs/PIPELINE.md) documents every property.
 
 ```yaml
 # .buildyard/pipeline.yml
