@@ -1,0 +1,154 @@
+/// The docs as pages for people, and the same text as Markdown for agents. The source is docs/*.md.
+namespace site
+
+pub const HOME: str = "https://gothammm.github.io/buildyard"
+
+priv struct Doc { file: str, slug: str, title: str, about: str }
+
+/// In the order of the navigation.
+priv const DOCS: [Doc; 6] = [
+    Doc { file: "START", slug: "start", title: "Get started", about: "Install Buildyard and run your first build" }
+    Doc { file: "PIPELINE", slug: "pipeline", title: "Pipeline file", about: "Every property of .buildyard/pipeline.yml, with examples and failure codes" }
+    Doc { file: "TEAM", slug: "team", title: "Work with a server", about: "Webhooks, environments, approvals, roles and runners" }
+    Doc { file: "SERVER", slug: "server", title: "Run a server", about: "Set up a Linux machine with TLS, backups and monitoring" }
+    Doc { file: "COMMANDS", slug: "commands", title: "Commands", about: "Every command of the program, its options and exit status" }
+    Doc { file: "AI", slug: "ai", title: "AI agents", about: "How an agent reads these docs, writes a pipeline and reads a failure" }
+]
+
+/// A place on a page. `deep` is one under another.
+priv struct Place { id: str, title: str, deep: bool }
+
+/// Links between the files lead to the pages, or to the Markdown of them.
+priv fn linked(text: str, markdown: bool) -> str {
+    let t = text.clone()
+    for d in DOCS {
+        let to = if markdown { "$HOME/docs/${d.slug}.md" } else { "../${d.slug}/" }
+        t = t.replace("](${d.file}.md", "]($to")
+    }
+    t.replace("](ARCHITECTURE.md", "]($REPO/blob/main/docs/ARCHITECTURE.md")
+}
+
+/// The list of contents that the file has for readers on GitHub. The navigation has it here.
+priv fn without_contents(text: str) -> str { std.text.join([l.clone() for l in text.split("\n") if !(l.starts_with("- [") && l.contains("](#"))], "\n") }
+
+/// Comments are quiet and keys are strong, in files and commands.
+priv fn coloured(html: str) -> str {
+    let parts = html.split("<pre><code class=\"language-")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        let at = p.find("\">") ?? 0
+        let end = p.find("</code></pre>") ?? p.len()
+        let kind = p[0..at].clone()
+        let lines: Vec<str> = []
+        let example = p[at + 2..end].clone()
+        for l in example.split("\n") {
+            let note = if kind != "yaml" && kind != "sh" { l.len() } else if l.starts_with("#") { 0u64 } else { l.find(" #") ?? l.len() }
+            let code = l[0..note].clone()
+            let rest = l[code.len()..].clone()
+            if kind == "yaml" {
+                let word = code.trim_start().clone()
+                let from = code.len() - word.len() + (if word.starts_with("- ") { 2u64 } else { 0u64 })
+                let n = code[from..].find(":") ?? 0
+                if n > 0 && !code[from..from + n].contains(" ") { code = "${code[0..from]}<b>${code[from..from + n]}</b>${code[from + n..]}" }
+            }
+            lines.push(if rest == "" { code.clone() } else { "$code<i>$rest</i>" })
+        }
+        out.push("<div class=\"code\"><button class=\"copy\" type=\"button\" hidden>Copy</button><pre tabindex=\"0\"><code>${std.text.join(lines, "\n")}${p[end..]}".replace("</code></pre>", "</code></pre></div>"))
+    }
+    out
+}
+
+/// The headings of a page, from its HTML.
+priv fn places(html: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for level in html.split("<h") {
+        let deep = level.starts_with("3 id=\"")
+        if !deep && !level.starts_with("2 id=\"") { continue }
+        let rest = level[6..].clone()
+        let q = rest.find("\"") ?? 0
+        let from = (rest.find(">") ?? 0) + 1
+        out.push(Place { id: rest[0..q].clone(), title: rest[from..rest.find("</h") ?? from].clone(), deep })
+    }
+    out
+}
+
+priv fn side(here: str, list: Vec<Place>, up: str) -> str {
+    let out = ""
+    for d in DOCS {
+        out.push("<li><a href=\"$up${d.slug}/\"${if d.slug == here { " aria-current=\"page\"" } else { "" }}>${d.title}</a>")
+        if d.slug == here { out.push("<ul>"); for p in list { out.push("<li${if p.deep { " class=\"deep\"" } else { "" }}><a href=\"#${p.id}\">${p.title}</a></li>") }; out.push("</ul>") }
+        out.push("</li>")
+    }
+    "<ul>$out</ul>"
+}
+
+priv fn frame(title: str, about: str, up: str, markdown: str, body: str) -> str {
+    let head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>$title · Buildyard docs</title><meta name=\"description\" content=\"$about\"><meta property=\"og:title\" content=\"$title · Buildyard docs\"><meta property=\"og:description\" content=\"$about\"><link rel=\"icon\" href=\"${up}icon.svg\"><link rel=\"alternate\" type=\"text/markdown\" href=\"$markdown\"><link rel=\"stylesheet\" href=\"${up}app.css\"><link rel=\"stylesheet\" href=\"${up}site.css\"><link rel=\"stylesheet\" href=\"${up}docs.css\"><script defer src=\"${up}docs.js\"></script></head><body class=\"docs\">"
+    let top = "<header class=\"bar\"><a class=\"home\" href=\"$up\">${blocks("24")}<b>Buildyard</b></a><span class=\"alpha\">Alpha version</span><nav><a href=\"${up}docs/\" aria-current=\"true\">Docs</a></nav><a class=\"button\" href=\"$REPO\">GitHub</a></header>"
+    "$head$top$body${foot(up)}</body></html>"
+}
+
+priv fn doc_page(i: u64, html: str) -> str {
+    let d = DOCS[i]
+    let list = places(html)
+    let nav = side(d.slug, list, "../")
+    let before = if i == 0 { "<span></span>" } else { "<a class=\"turn\" href=\"../${DOCS[i - 1].slug}/\" rel=\"prev\"><small>Previous</small><b>${DOCS[i - 1].title}</b></a>" }
+    let after = if i + 1 == DOCS.len() { "" } else { "<a class=\"turn next\" href=\"../${DOCS[i + 1].slug}/\" rel=\"next\"><small>Next</small><b>${DOCS[i + 1].title}</b></a>" }
+    frame(d.title, d.about, "../../", "../${d.slug}.md", "<main class=\"doc\"><nav class=\"side\" aria-label=\"Docs\">$nav</nav><details class=\"box menu\"><summary>All docs</summary><nav aria-label=\"Docs\">$nav</nav></details><article><div class=\"top\"><h1>${d.title}</h1><div class=\"actions\"><button class=\"copy-page\" type=\"button\" data-from=\"../${d.slug}.md\" hidden>Copy page</button><a class=\"button\" href=\"../${d.slug}.md\">Markdown</a></div></div>$html<div class=\"turns\">$before$after</div></article></main>")
+}
+
+priv fn hub() -> str {
+    let cards = ""
+    for d in DOCS { cards.push("<a class=\"box card-link\" href=\"${d.slug}/\"><b>${d.title}</b><span>${d.about}</span></a>") }
+    frame("Docs", "Install Buildyard, write a pipeline, run a server, and deploy with approval", "../", "../llms.txt", "<main class=\"hub\"><h1>From first step to deployment</h1><p>Install Buildyard, describe your build in one file, and run it in sandboxes on your machine or on a server.</p>${coloured("<pre><code class=\"language-sh\">curl -fsSL $HOME/install.sh | sh\nbuildyard run                # the pipeline of this folder\nbuildyard local              # the pages and two runners\n</code></pre>")}<div class=\"cards\">$cards</div><p class=\"agents\">For agents: <a href=\"../llms.txt\">llms.txt</a> lists all pages as Markdown, and <a href=\"../llms-full.txt\">llms-full.txt</a> has them in one file.</p></main>")
+}
+
+/// Every link to a page or a heading of the docs must lead somewhere.
+priv fn broken(pages: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pages.len() {
+        for part in pages[i].split("href=\"") {
+            let to = part[0..part.find("\"") ?? 0].clone()
+            let at = to.find("#") ?? continue
+            let page = to[0..at].clone()
+            let k = i
+            if page != "" {
+                let found = false
+                for n in 0..DOCS.len() { if page == "../${DOCS[n].slug}/" { k = n; found = true } }
+                if !found { continue }
+            }
+            if !pages[k].contains("id=\"${to[at + 1..]}\"") { out.push("docs/${DOCS[i].file}.md: $to") }
+        }
+    }
+    out
+}
+
+pub fn write_docs() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let all = "# Buildyard\n\n> A CI/CD tool that runs every step of a build in a sandbox, on your machine or on your server.\n"
+    let index = all.clone()
+    index.push("\nThe pipeline is defined in `.buildyard/pipeline.yml`. Check it with `buildyard validate`, and run it with `buildyard run --json`.\n\n## Docs\n\n")
+    let pages: Vec<str> = []
+    for d in DOCS {
+        let source = std.sys.Fs.read_text("docs/${d.file}.md")?
+        let text = linked(source, true).replace("](#", "]($HOME/docs/${d.slug}.md#")
+        std.sys.Fs.make_dir_all("site/dist/docs/${d.slug}")?
+        std.sys.Fs.write("site/dist/docs/${d.slug}.md", std.bytes.of_str(linked(source, true)))?
+        index.push("- [${d.title}]($HOME/docs/${d.slug}.md): ${d.about}\n")
+        all.push("\n$text")
+        let body = without_contents(linked(source, false))
+        // The title stands next to the buttons.
+        let r = md.HtmlStream.new(md.Options { flavor: .Gfm, heading_ids: true })
+        let html = r.render(body[(body.find("\n") ?? 0)..].clone())
+        html.push(md.HtmlStream.finish(mut r))
+        pages.push(coloured(html).replace("<table>", "<div class=\"table\"><table>").replace("</table>", "</table></div>"))
+    }
+    let wrong = broken(pages)
+    for w in wrong { std.sys.Stdio.eprintln("A link leads nowhere in $w") }
+    assert wrong.is_empty()
+    for i in 0..pages.len() { std.sys.Fs.write("site/dist/docs/${DOCS[i].slug}/index.html", std.bytes.of_str(doc_page(i, pages[i])))? }
+    index.push("\n## Optional\n\n- [All pages in one file]($HOME/llms-full.txt)\n- [Architecture]($REPO/blob/main/docs/ARCHITECTURE.md): the design, also of what is not built yet\n- [Source]($REPO)\n")
+    std.sys.Fs.write("site/dist/docs/index.html", std.bytes.of_str(hub()))?
+    std.sys.Fs.write("site/dist/llms.txt", std.bytes.of_str(index))?
+    std.sys.Fs.write("site/dist/llms-full.txt", std.bytes.of_str(all))?
+}

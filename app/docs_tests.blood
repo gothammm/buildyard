@@ -1,0 +1,17 @@
+/// Keeps docs/COMMANDS.md true to what the program says about itself.
+namespace buildyard
+
+test "every command and option has a place in the docs" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("docs/COMMANDS.md")? }
+    let missing: Vec<str> = []
+    for line in HELP.split("\n") {
+        let l = line.trim().clone()
+        if l.starts_with("--") { let name = l.split(" ")[0].clone(); if !text.contains("`$name") { missing.push(name) } }
+        if l.starts_with("buildyard ") {
+            let words = l.split(" ")
+            let name = if words[1] == "user" || words[1] == "cache" { "${words[1]} ${words[2]}" } else { words[1].clone() }
+            if !text.contains("\n### buildyard $name\n") { missing.push(name) }
+        }
+    }
+    assert missing == []
+}

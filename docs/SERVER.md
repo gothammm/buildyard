@@ -4,7 +4,7 @@ One Linux machine with systemd, [Docker](https://docs.docker.com/engine/install/
 
 ## The program and its users
 
-```
+```sh
 curl -fsSL https://gothammm.github.io/buildyard/install.sh | sudo env BUILDYARD_BIN=/usr/local/bin sh
 sudo useradd --system --home-dir /var/lib/buildyard --shell /usr/sbin/nologin buildyard
 sudo useradd --system --home-dir /var/lib/buildyard-runner --shell /usr/sbin/nologin buildyard-runner
@@ -16,7 +16,7 @@ Server and runner are two users, because who can use Docker can do everything on
 
 `/etc/systemd/system/buildyard.service`:
 
-```
+```ini
 [Unit]
 Description=Buildyard server
 After=network-online.target
@@ -45,13 +45,13 @@ WantedBy=multi-user.target
 
 `/etc/caddy/Caddyfile`:
 
-```
+```text
 ci.example.com {
 	reverse_proxy 127.0.0.1:8190
 }
 ```
 
-```
+```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now buildyard
 sudo systemctl reload caddy
@@ -62,14 +62,14 @@ sudo -u buildyard buildyard user add ada --data /var/lib/buildyard    # prints t
 
 Make a token on the page Runners and write it to `/etc/buildyard/runner.env`, which only root can read:
 
-```
+```sh
 sudo mkdir -p /etc/buildyard
 sudo sh -c 'umask 077; cat > /etc/buildyard/runner.env'               # BUILDYARD_TOKEN=yard_..., then Ctrl+D
 ```
 
 `/etc/systemd/system/buildyard-runner.service`:
 
-```
+```ini
 [Unit]
 Description=Buildyard runner
 After=network-online.target docker.service
@@ -95,7 +95,7 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 ```
 
-```
+```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now buildyard-runner
 ```
@@ -104,7 +104,7 @@ sudo systemctl enable --now buildyard-runner
 
 Every night at 3:17, kept for 7 days, in `/etc/cron.d/buildyard`. The first line lets cron find the program:
 
-```
+```text
 PATH=/usr/local/bin:/usr/bin:/bin
 17 3 * * * buildyard cd /var/lib/buildyard && rm -f new.tar.gz && buildyard backup new.tar.gz --data . && mv new.tar.gz backup-$(date +\%u).tar.gz
 ```
@@ -113,7 +113,7 @@ Copy these files to another machine. Copy `/var/lib/buildyard/key` once to a saf
 
 To restore, stop the server, move its old folder away, and run as root:
 
-```
+```sh
 sudo install -d -o buildyard -g buildyard -m 700 /var/lib/buildyard
 sudo -u buildyard buildyard restore FILE --data /var/lib/buildyard --key KEYFILE
 ```

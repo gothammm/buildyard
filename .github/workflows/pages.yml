@@ -1,10 +1,10 @@
 name: pages
 
-# Builds the landing page and publishes it on GitHub Pages.
+# Builds the landing page and the docs, and publishes them on GitHub Pages.
 on:
   push:
     branches: [main]
-    paths: ["site/**", "web/**", "docs/images/**", "scripts/install.sh", "packages/web/pages.blood", ".github/workflows/pages.yml"]
+    paths: ["site/**", "web/**", "docs/**", "scripts/install.sh", "packages/web/pages.blood", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
