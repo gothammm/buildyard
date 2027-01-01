@@ -2,7 +2,7 @@
 
 The file `.buildyard/pipeline.yml` defines the steps of a build, their order and the sandbox of each step. `buildyard run`, `buildyard local` and a Buildyard server read the same file. The path is fixed: a file named `pipeline.yaml` is not read.
 
-This page describes Buildyard 0.3.0.
+This page describes Buildyard 0.3.1.
 
 - [Quick start](#quick-start)
 - [All properties](#all-properties)

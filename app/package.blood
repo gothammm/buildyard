@@ -1,7 +1,7 @@
 /// The program `buildyard`.
 Package {
     name: "buildyard"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "buildyard.main"
     deps: [
         Dep { name: "yard.core", caps: [] }
