@@ -95,6 +95,8 @@ pub struct Options {
     /// Whether the courier can send results to GitHub.
     pub reports: bool = false
     pub version: str = "0"
+    /// How many megabytes the server sends in a day at most, or 0 for no limit.
+    pub traffic_mb: i64 = 0
 }
 
 pub bundle Uses = { sql.Db, bl.Log, bl.Live, bl.Later, std.sys.Clock, std.sys.Random, std.sys.Fs }
@@ -103,10 +105,14 @@ pub layer App(o: Options): bl.Web needs { Uses } {
     let tidied: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
     let bell: std.sync.Mutex<Bell> = new_bell()
     let desk: std.sync.Mutex<Desk> = new_desk()
+    let today: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
+    let sent: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
     let well: std.cell.Cell<bool> = std.cell.Cell.new(true)
 
     fn respond(req: bl.Req) -> bl.Resp {
         let now = now_ms()
+        if today.get() != now / DAY_MS { today.set(now / DAY_MS); sent.set(0) }
+        if o.traffic_mb > 0 && sent.get() > o.traffic_mb * 1_000_000 && !is_work(req.path) { return bl.Resp.text(503, "This server has sent what it may for today. It goes on at midnight UTC.") }
         let rings = can_ring(req)
         if now - tidied.get() > 5_000 {
             tidied.set(now)
@@ -115,12 +121,17 @@ pub layer App(o: Options): bl.Web needs { Uses } {
             rings = true
         }
         let r = bl.secure_headers(req) { req => answer(o, bell, desk, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+        // Headers take about 500 bytes.
+        sent.set(sent.get() + 500 + (r.body.len() + r.data.len()).to_i64())
         if req.path == "/healthz" && !well.get() { return bl.Resp.text(503, "the database does not take changes") }
         if rings && o.courier != "" { hand_out(o, desk) catch { _ => bl.Log.error("the courier was not told") } }
         if rings { ring(bell) catch { _ => bl.Log.error("waiting runners were not told") } }
         r
     }
 }
+
+/// Builds go on when the traffic of a day is used up: their answers are small, and only a token or a signature opens them.
+priv fn is_work(path: str) -> bool { path == "/healthz" || path.starts_with("/api/runner/") || path.starts_with("/api/courier/") || path.starts_with("/hooks/") }
 
 /// What keeps this server from its work, or nothing. Everybody can ask, so it says little.
 priv fn illness(data: str) -> str needs { sql.Db, bl.Log, std.sys.Fs } {

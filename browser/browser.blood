@@ -19,6 +19,9 @@ priv const ROWS_LOST: u32 = 13
 priv const CLICKED: u32 = 14
 priv const LOADED: u32 = 15
 priv const TURNED: u32 = 16
+priv const COPIED: u32 = 17
+priv const NOT_COPIED: u32 = 18
+priv const COPY_OVER: u32 = 19
 
 priv const LINE: f64 = 24.0
 /// Rows that are fetched at once, and how many of them are above the first that can be seen.
@@ -33,7 +36,10 @@ pub fn page_run(what: u32, kept: u32, event: u32) needs { Browser } {
     match what {
         START => start()
         SUBMIT => busy(e)
-        CLICKED => leave(e)
+        CLICKED => { let b = e.get("target").around(".copy"); if b.there() { copy(b) } else { leave(e) } }
+        COPIED => copy_state(k, "done", "Copied")
+        NOT_COPIED => copy_state(k, "failed", "Not copied")
+        COPY_OVER => { let _ = k.call("removeAttribute", [js("data-state")]); let _ = k.call("setAttribute", [js("aria-label"), js("Copy")]) }
         LOADED => { let _ = root().call("removeAttribute", [js("data-loading")]) }
         // The browser can bring back a page as it was when it was left.
         SHOWN => if e.get("persisted").yes() { let _ = WINDOW.get("location").call("reload", []) }
@@ -81,6 +87,7 @@ priv fn start() needs { Browser } {
     document().listen("submit", SUBMIT)
     document().listen("click", CLICKED)
     WINDOW.listen("pageshow", SHOWN)
+    for b in document().many(".copy") { b.set("hidden", js_bool(false)) }
     let _ = WINDOW.call("setInterval", [on(SECOND, NOTHING), js_number(1000.0)])
     let live = document().one("main[data-live]")
     if live.there() {
@@ -160,6 +167,19 @@ priv fn busy(e: Js) needs { Browser } {
     if by.has("name") { let _ = form.call("append", [hidden(by)]) }
     let near = by.around(".actions")
     for b in (if near.there() { near } else { form }).many("button") { b.set("disabled", js_bool(true)) }
+}
+
+/// Copies the field next to the button. Without TLS, browsers have no clipboard for a page.
+priv fn copy(b: Js) needs { Browser } {
+    let board = WINDOW.get("navigator").get("clipboard")
+    if !board.there() { page_run(NOT_COPIED, b.at, 0); return }
+    then(board.call("writeText", [b.get("parentElement").one("input").get("value")]), COPIED, NOT_COPIED, b)
+}
+
+priv fn copy_state(b: Js, state: str, word: str) needs { Browser } {
+    b.get("dataset").set("state", js(state))
+    let _ = b.call("setAttribute", [js("aria-label"), js(word)])
+    let _ = WINDOW.call("setTimeout", [on(COPY_OVER, b), js_number(1500.0)])
 }
 
 /// A link to another page was chosen, so something loads now. Not for one that opens a new tab or saves a file.

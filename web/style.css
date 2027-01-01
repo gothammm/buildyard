@@ -61,7 +61,7 @@ textarea, select { width: 100%; padding: 6px 12px; border: 2px solid var(--edge)
 .start { display: flex; align-items: end; gap: 16px } .start label { width: 320px }
 .bad { color: var(--bad); font-weight: 600 }
 details > .form { padding-top: 8px } details summary { padding: 16px 24px; font: 20px/24px Head, sans-serif; cursor: pointer }
-.login { width: min(400px, 100%); margin: 10vh auto 0; padding: 32px } .login form { display: grid; gap: 16px; margin-top: 24px } .login .others { display: grid; gap: 12px } .login .others form { margin-top: 16px } .login .loading { margin-top: 24px }
+.login { width: min(400px, 100%); margin: 10vh auto 0; padding: 32px } .login form { display: grid; gap: 16px; margin-top: 24px } .login .others { display: grid; gap: 16px; margin-top: 16px } .login .others form { margin: 0 } .login .actions button { flex: 1 } .login .loading { margin-top: 24px }
 .scroll { overflow-x: auto; scrollbar-width: thin } .pipes { position: relative } .pipes > svg { position: absolute; inset: 0 }
 .pipes .open { stroke: var(--edge); stroke-dasharray: 8 4 } .pipes .done { stroke: var(--ok) }
 .card { position: absolute; display: flex; flex-direction: column; justify-content: center; gap: 4px; width: 250px; height: 72px; padding: 0 16px; border: 2px solid var(--line); background: var(--surface); clip-path: var(--notch) }
@@ -108,3 +108,7 @@ s { text-decoration: none } .b { font-weight: 600 } .dim { color: var(--muted) }
 @media (prefers-reduced-motion: reduce) { .icon.running path, .icon.canceling path { animation: breathe 2s infinite } .icon:is(.running, .canceling) path:nth-child(n) { animation-name: breathe } button, .button { transition: none } }
 .person summary > small { color: var(--muted) } .person .form { padding-top: 16px } .person .start { padding: 0 } .roles dl { display: block; padding: 12px 24px 20px } .roles dl div { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 16px; padding: 4px 0 } .roles dt { color: var(--ink); font-weight: 600 }
 @media (max-width: 759px) { .roles dl { padding: 12px 16px 16px } .roles dl div { grid-template-columns: 104px minmax(0, 1fr); gap: 12px } .bar nav { gap: 20px } .person .actions form, .person .actions button { flex: 1 } }
+.signs { display: grid } .signs .icon { grid-area: 1 / 1; transition: opacity .15s, transform .15s } .signs .icon:not(.sheets), [data-state] .sheets { opacity: 0; transform: scale(.6) } [data-state=done] .signs .passed, [data-state=failed] .signs .failed { opacity: 1; transform: none } [data-state=done] .passed { color: var(--ok) } [data-state=failed] .failed { color: var(--bad) }
+@media (prefers-reduced-motion: reduce) { .signs .icon { transition: none } }
+.value { display: flex; align-items: end; gap: 8px; max-width: 640px } .value label { flex: 1; min-width: 0 } .value .copy { width: 36px; flex: none; padding: 0 } .copy[hidden] { display: none }
+@media (max-width: 759px) { .value .copy { width: 44px } }

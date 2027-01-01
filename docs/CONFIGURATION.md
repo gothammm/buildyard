@@ -65,6 +65,7 @@ BUILDYARD_PASSWORD_LOGIN=false
 | `BUILDYARD_KEY` | 64 hex digits that encrypt the secrets in the database. Without it, the first start writes a key to the file `key` in the data folder |
 | `BUILDYARD_PORT` | The port, `8190` if you leave it out |
 | `BUILDYARD_LISTEN` | The IPv4 address to listen on, `127.0.0.1` if you leave it out |
+| `BUILDYARD_TRAFFIC_MB` | How many megabytes the server sends in a day at most. Then pages wait until midnight UTC, and builds go on. Without it there is no limit |
 | `BUILDYARD_RUNNERS` | How many runners to start with the server |
 | `BUILDYARD_ALLOW_HOST` | `true` allows steps with `sandbox: host` on those runners |
 | `BUILDYARD_BLOCK_LAN` | `true` keeps steps away from private addresses |

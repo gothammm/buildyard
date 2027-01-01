@@ -69,7 +69,7 @@ pub fn people_page(s: Shell, a: Access, csrf: str, made: (str, str), why: str) -
         let you = if m.name == s.name { " · you" } else { "" }
         list.push("<details class=\"event person\"><summary><span class=\"what\"><b>${e(m.name)}</b><small>${role_name(m.role)}$you$with</small></span><small>added ${ago(m.created_ms, now)}</small></summary><div class=\"form\"><form class=\"start\" method=\"post\" action=\"/people/${m.id}/role\">${token(csrf)}${role_choice(m.role)}${button("Save role", "Saving", "primary")}</form><div class=\"actions\"><form method=\"post\" action=\"/people/${m.id}/password\">${token(csrf)}${button("New password", "Making", "quiet")}</form><form method=\"post\" action=\"/people/${m.id}/remove\">${token(csrf)}${button("Remove ${e(m.name)}", "Removing", "danger")}</form></div><small>A new password or removal logs this person out everywhere and ends their API tokens.</small></div></details>")
     }
-    let shown = if made.0 == "" { "" } else { "<section class=\"box form\"><h2><b>Password of ${e(made.0)}</b></h2><p>It is shown only now. Send it to them safely. They can change it under Settings.</p><label><span>Password</span><input readonly value=\"${e(made.1)}\"></label></section>" }
+    let shown = if made.0 == "" { "" } else { "<section class=\"box\"><h2><b>Password of ${e(made.0)}</b></h2><div class=\"form\"><p>It is shown only now. Send it to them safely. They can change it under Settings.</p>${value("Password", made.1)}</div></section>" }
     let gone = ""
     let seen: Vec<str> = []
     for i in known {
@@ -79,11 +79,16 @@ pub fn people_page(s: Shell, a: Access, csrf: str, made: (str, str), why: str) -
     }
     if gone != "" { gone = "<section class=\"box list\"><h2><b>Removed</b></h2>$gone</section>" }
     let add = if a.password { "<section class=\"box\"><h2><b>Add a person</b></h2><form class=\"form\" method=\"post\" action=\"/people\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\" autocomplete=\"off\"", "Small letters, digits, dots and dashes")}${role_choice("member")}<div class=\"actions\">${button("Add person", "Adding", "primary")}</div></form></section>" } else { "" }
-    let who = if a.with.is_none() { "" } else { "<section class=\"box form\"><h2><b>Login with ${std.text.join([n.1.clone() for n in a.names()], " or ")}</b></h2><p>These addresses get an account with their first login, as ${role_name(a.role)}. The settings of the server have the list.</p><p>${std.text.join(["<code>${e(x)}</code>" for x in a.allowed], " ")}</p>${if a.admins.is_empty() { "" } else { "<p>As Admin: ${std.text.join(["<code>${e(x)}</code>" for x in a.admins], " ")}</p>" }}</section>" }
+    let who = ""
+    if a.with.is_some() {
+        who = "<section class=\"box roles\"><h2><b>Login with ${std.text.join([n.1.clone() for n in a.names()], " or ")}</b><span>From the settings of the server</span></h2><dl>${fact("New admins", codes(a.admins))}${fact("New ${role_name(a.role).lower()}s", codes(a.allowed))}</dl></section>"
+    }
     let roles = ""
     for r in ROLES { roles.push("<div><dt>${r.1}</dt><dd>${r.2}</dd></div>") }
     page(s, "${heading("People", "", "")}$shown${if why == "" { "" } else { "<div class=\"box form\">${problem(why)}</div>" }}<div class=\"box list\">$list</div>$who$add$gone<section class=\"box roles\"><h2><b>Roles</b></h2><dl>$roles</dl></section>")
 }
+
+priv fn codes(list: Vec<str>) -> str { std.text.join(["<code>${e(x)}</code>" for x in list], ", ") }
 
 priv fn role_choice(now: str) -> str {
     let out = ""

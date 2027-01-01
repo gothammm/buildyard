@@ -22,6 +22,10 @@ The commands and the pipeline file can still change between versions.
 - **Deployments with approval.** An environment has its own secrets and says which branches can deploy. A person sees the commands and the commit before they approve.
 - **Roles.** Viewers look, members build, maintainers approve and deploy, admins manage people and tokens.
 - **Secrets stay secret.** Encrypted, never shown again, hidden in logs, and only for the steps that name them.
+- **Made for AI agents.** Over MCP, an agent finds the failure, reads the log and starts the build again. It can never approve a deployment.
+- **Login with Google and GitHub**, or with passwords. You say which addresses get in.
+- **Results on GitHub.** Commits and pull requests show whether their build passed.
+- **API.** Builds, failures and logs as JSON, with tokens that expire.
 - **Audit trail.** Who started, approved, deployed or changed what, and when. Entries cannot be edited, and download as CSV.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
 - **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
@@ -33,7 +37,7 @@ The commands and the pipeline file can still change between versions.
 - **Small to run.** One program and a SQLite file.
 - **Light and dark, desktop and phone.**
 
-Next: reports and OpenTelemetry, then MCP tools with which AI agents fix failed and slow builds.
+Next: metrics and alerts, reports and OpenTelemetry.
 
 ## Install
 
@@ -88,7 +92,15 @@ buildyard user add ada                 # the first person is an admin; prints a 
 BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --block-lan
 ```
 
-Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190. [Run a server](https://gothammm.github.io/buildyard/docs/server/) has the whole setup with systemd, TLS, backups and updates.
+Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190. [Run a server](https://gothammm.github.io/buildyard/docs/server/) has the whole setup with systemd, TLS, backups and updates, and [Fly.io](https://gothammm.github.io/buildyard/docs/fly/) the one for a small cloud machine.
+
+Every option can also be a variable of the environment or in a `.env` file, and `buildyard settings` shows what applies. [Configuration](https://gothammm.github.io/buildyard/docs/configuration/) has all of them, with login through Google and GitHub.
+
+Connect an agent with a token from your account page:
+
+```
+claude mcp add --transport http buildyard https://ci.example.com/mcp --header "Authorization: Bearer yard_api_..."
+```
 
 `--block-lan` keeps steps away from your local network, the metadata address of a cloud machine and the machine itself. It adds rules to the firewall of the machine for this, so you have to ask for it.
 

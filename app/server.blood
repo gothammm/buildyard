@@ -83,6 +83,9 @@ priv fn serving(o: ServeOptions, s: Settings) -> u8 needs { std.sys.Host } fails
     let data = data_folder(o.data)?
     let url = if o.url != "" { o.url.clone() } else { "http://localhost:${o.port}" }
     let access = access_of(s, url)?
+    let most = s.get("BUILDYARD_TRAFFIC_MB")
+    let traffic = if most == "" { 0i64 } else { std.num.parse_i64(most) ?? 0 }
+    if most != "" && (traffic < 1 || traffic > 1_000_000_000) { fail Stop { code: 2, text: "BUILDYARD_TRAFFIC_MB must be a number of megabytes a day" } }
     if url.starts_with("http://") && !is_here(url) { std.sys.Stdio.eprintln("buildyard: $url has no TLS, so others on the way can read passwords and sessions. Use an https address") }
     provide { bl.Log.Stderr, sql.sqlite.Open("$data/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
@@ -113,7 +116,7 @@ priv fn serving(o: ServeOptions, s: Settings) -> u8 needs { std.sys.Host } fails
             children.push_linear(courier_child(o, s, url, secret)?)
         }
         print("Buildyard is at $url\n")?
-        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, bl.Later.Memory, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key, access, courier: secret, reports: token != "", version: VERSION }) } {
+        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, bl.Later.Memory, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key, access, courier: secret, reports: token != "", version: VERSION, traffic_mb: traffic }) } {
             bl.server.serve_later_on(o.listen, o.port, bl.server.Limits {}) catch {
                 std.sys.IoError { kind, .. } => fail Stop { code: 1, text: "cannot listen on port ${o.port}: ${std.sys.IoKind.message(kind)}" }
                 _ => fail Stop { code: 1, text: "two pages have the same address" }

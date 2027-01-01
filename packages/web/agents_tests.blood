@@ -210,3 +210,15 @@ test "only real repositories on GitHub count" {
     assert github_repo("https://github.com/ada/shop") == "ada/shop" && github_repo("https://github.com/ada/shop.git/") == "ada/shop" && github_repo("git@github.com:ada/shop.git") == "ada/shop"
     for bad in ["https://github.com.evil.org/ada/shop", "https://github.com/ada", "https://github.com/ada/shop/x", "https://github.com/ada/..", "https://github.com/ada/sh?op", "/home/ada/shop", "https://gitlab.com/ada/shop"] { assert github_repo(bad) == "" }
 }
+
+test "after the traffic of a day pages wait, and builds go on" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING, traffic_mb: 1 }) } {
+        let _ = ready()?
+        let n: i64 = 0
+        while get("/login", "").status == 200 { n += 1; assert n < 1_000 }
+        assert n > 100 && get("/login", "").status == 503 && get("/healthz", "").status != 303
+        assert as_courier("/api/runner/claim", "{}", "yard_x").status == 401
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+        assert get("/login", "").status == 200
+    }
+}

@@ -299,7 +299,7 @@ Reports come from SQL, with nearest-rank median and 95th percentile: pipeline, s
 
 ## Schema
 
-This is the plan for all milestones. What exists is in `packages/web/schema.blood`; users, sessions and runner tokens are tables of Buildyard. Times are milliseconds.
+This is the plan for all milestones. What exists is in `packages/web/schema.blood`; users, sessions, identities, runner tokens and API tokens are tables of Buildyard. Times are milliseconds.
 
 ```sql
 CREATE TABLE pipelines (
@@ -422,11 +422,16 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 - **Trust:** whoever can push a branch can run any command in a sandbox. So a pipeline has no secrets of its own: they belong to an environment, which only its allowed branches reach. Protect those branches on the Git host, because an agent with push access to `main` changes what an approval is asked for.
 - **Untrusted text:** logs, error lines, step and branch names, commit messages and problem notes. MCP returns them as plain text and marked as such, and no tool can approve, show secrets or make tokens. The page and the CLI render colours only and drop all other escape codes; `--raw` turns this off in the CLI.
 
+- **Settings:** `app/settings.blood` is the one list of them. An option goes before the environment, and that before the `.env` file. Child processes get none of them.
+- **Login with a provider:** OAuth with state and PKCE through `bl.auth`. Only addresses on the lists of the server, and only those that the provider confirmed. Accounts are never joined by address, and a removed person stays out.
+- **Outgoing calls:** the server answers one request at a time, so it never waits for another server itself. `buildyard courier`, a process that it starts, does the calls to Google and GitHub and brings the answers back. It has a secret that changes with every start, and ends when the server is gone.
+- **API tokens:** stored as a hash, with an end of 30, 90 or 365 days. A token never has more rights than its person has now, and starts at most 10 builds an hour.
+
 ## Lists
 
 Long lists (builds, deployments, the audit trail) come in parts, through one function: `part_of` in `packages/web/paging.blood`. It is keyset pagination: a part starts after the keys of a row, and not after a count of rows. So the last part is as fast as the first, and new rows move nothing. A list names its table, its filters and its sort keys, which must be unique together and have an index.
 
-Programs get the same lists as JSON, for now only with the session of a browser; tokens follow with the MCP tools.
+Programs get the same lists as JSON, with an API token or the session of a browser. The audit trail needs the session of an admin.
 
 | Address | Filters |
 |---|---|
@@ -438,12 +443,14 @@ Each takes `limit`, 1 to 100 and 50 without, and `cursor`. The answer is `{ "ite
 
 ## MCP tools
 
-Bearer token only, same functions as the API.
+`POST /mcp`, in `packages/web/agents.blood`. Bearer token only, same functions as the API, and the limits of the token apply.
 
 | Scope | Tools |
 |---|---|
-| `read` | `list_pipelines`, `list_builds`, `get_build`, `get_failure`, `read_log`, `get_metrics`, `list_problems`, `list_environments`, `list_runners`, `validate_pipeline` |
-| `build` | `start_build`, `cancel_build`, `rebuild`, `claim_problem`, `release_problem` |
+| `read` | `list_pipelines`, `list_builds`, `get_build`, `get_failure`, `read_log`, `list_environments`, `list_runners`, `validate_pipeline` |
+| `build` | `start_build`, `cancel_build`, `rebuild` |
+
+Later: `get_metrics`, `list_problems`, `claim_problem`, `release_problem`.
 
 `get_build` says when a job waits for a person, with the address of the page.
 
@@ -451,12 +458,13 @@ Bearer token only, same functions as the API.
 
 1. **Built:** `run`, `validate`, `cache clear`: parser, scheduler, sandboxes, caches, outputs, limits, failures, logs.
 2. **Built:** `serve`, `runner`, `local`, `user add`: login, webhooks, log streaming, build pages.
-3. **Built:** environments, secrets, approvals, deployments. Next: reports, OpenTelemetry.
-4. MCP, problems, events, installer, `update`.
+3. **Built:** environments, secrets, approvals, deployments, roles, audit trail, backups.
+4. **Built:** settings from the environment, login with Google and GitHub, API tokens, MCP, commit statuses. Next: installer, `update`, metrics.
+5. Reports, OpenTelemetry, problems, events.
 
 ## Not in version 1
 
-Matrix, plugins, schedules, commit statuses, pull requests from forks, roles, OAuth, several server processes, Windows, sandboxes prepared in advance, a step type for images, retry of one job. Buildyard runs deploy steps; it does not host the applications.
+Matrix, plugins, schedules, pull requests from forks, OAuth for MCP clients, several server processes, Windows, sandboxes prepared in advance, a step type for images, retry of one job. Buildyard runs deploy steps; it does not host the applications.
 
 ## Prove first
 

@@ -76,6 +76,12 @@ priv fn field(label: str, name: str, value: str, more: str, hint: str = "") -> s
     "<label><span>$label</span><input name=\"$name\" value=\"${e(value)}\" $more>${if hint == "" { "" } else { "<small>$hint</small>" }}</label>"
 }
 
+/// Two sheets, and what became of it: one of the three shows.
+pub fn copying() -> str { "<span class=\"signs\"><svg class=\"icon sheets\" viewBox=\"0 0 16 16\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"currentColor\"><path d=\"M1 1h9v3H8V3H3v7h1v2H1z\"/><path fill-rule=\"evenodd\" d=\"M6 6h9v9H6zM8 8v5h5V8z\"/></svg>${icon("passed")}${icon("failed")}</span>" }
+
+/// A value to take somewhere else, with a button that copies it.
+priv fn value(label: str, text: str) -> str { "<div class=\"value\"><label><span>$label</span><input readonly value=\"${e(text)}\"></label><button class=\"copy quiet\" type=\"button\" aria-label=\"Copy\" title=\"Copy\" hidden>${copying()}</button></div>" }
+
 pub fn login_page(a: Access, name: str, why: str, back: str) -> str {
     let hidden = "<input type=\"hidden\" name=\"back\" value=\"${e(back)}\">"
     let others = ""
@@ -144,7 +150,7 @@ pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str, curso
 pub fn pipeline_settings(s: Shell, csrf: str, p: Pipeline, f: NewForm, url: str, local: bool, why: str) -> str {
     let base = "/p/${p.slug}"
     let form = "<section class=\"box\"><form class=\"form\" method=\"post\" action=\"$base/settings\">${token(csrf)}${pipeline_fields(f, local, "")}${problem(f.why)}<div class=\"actions\">${button("Save", "Saving", "primary")}<a class=\"button quiet\" href=\"$base\">Back</a></div></form></section>"
-    let hook = "<section class=\"box\"><h2><b>Webhook</b></h2><form class=\"form\" method=\"post\" action=\"$base/secret\">${token(csrf)}<p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"><small>After a new secret, pushes are refused until the repository has it too</small></label><div class=\"actions\">${button("Make a new secret", "Making", "quiet")}</div></form></section>"
+    let hook = "<section class=\"box\"><h2><b>Webhook</b></h2><form class=\"form\" method=\"post\" action=\"$base/secret\">${token(csrf)}<p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p>${value("Address", "$url/hooks/${p.slug}")}${value("Secret", p.hook)}<small>After a new secret, pushes are refused until the repository has it too</small><div class=\"actions\">${button("Make a new secret", "Making", "quiet")}</div></form></section>"
     let end = if s.can("admin") { "<details class=\"box\"${if why == "" { "" } else { " open" }}><summary>Delete this pipeline</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its builds, logs, environments and secrets are deleted too. This cannot be undone. The audit trail stays.</p>${field("Type ${p.slug} to confirm", "name", "", "required pattern=\"${p.slug}\" title=\"${p.slug}\" spellcheck=\"false\" autocapitalize=\"none\" autocomplete=\"off\"")}${problem(why)}<div class=\"actions\">${button("Delete ${e(p.name)}", "Deleting", "danger")}</div></form></details>" } else { "" }
     page(s, "${heading("Settings", "", "<a href=\"$base\">${e(p.name)}</a>")}$form$hook$end")
 }
@@ -313,7 +319,7 @@ pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str n
     for t in tokens()? { keys.push("<div class=\"row\"><span class=\"what\"><b>${e(t.name)}</b><small>Queue ${e(t.queue)} · made ${ago(t.created_ms, now)}</small></span><form method=\"post\" action=\"/tokens/${t.id}/remove\">${token(csrf)}${button("Delete", "Deleting", "danger")}</form></div>") }
     let begin = r#"BUILDYARD_TOKEN="$(cat FILE)" buildyard runner --server "#
     begin.push(url)
-    let shown = if made == "" { "" } else { "<section class=\"box form\"><h2><b>New token</b></h2><p>It is shown only now. Save it in a file on the machine of the runner.</p><label><span>Token</span><input readonly value=\"${e(made)}\"></label><label><span>Start the runner</span><input readonly value=\"${e(begin)}\"></label></section>" }
+    let shown = if made == "" { "" } else { "<section class=\"box\"><h2><b>New token</b></h2><div class=\"form\"><p>It is shown only now. Save it in a file on the machine of the runner.</p>${value("Token", made)}${value("Start the runner", begin)}</div></section>" }
     let own = if s.can("admin") { "<section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>" } else { "" }
     page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div>$own")
 }
@@ -323,13 +329,14 @@ priv fn tokens_part(me: User, csrf: str, made: str, why: str, url: str) -> str n
     let now = now_ms()
     let list = ""
     for t in api_tokens(me.id)? {
-        let left = (t.expires_ms - now) / DAY_MS
-        let when = if t.expires_ms <= now { "expired" } else if left < 1 { "ends today" } else if left == 1 { "1 day left" } else { "$left days left" }
+        let left = (t.expires_ms - now + DAY_MS - 1) / DAY_MS
+        let when = if t.expires_ms <= now { "expired" } else if left == 1 { "ends within a day" } else { "$left days left" }
         list.push("<div class=\"row\"><span class=\"what\"><b>${e(t.name)}</b><small>${rights(t.builds == 1)} · $when · ${if t.seen_ms == 0 { "never used" } else { "used ${ago(t.seen_ms, now)}" }}</small></span><form method=\"post\" action=\"/settings/tokens/${t.id}/remove\">${token(csrf)}${button("Delete", "Deleting", "danger")}</form></div>")
     }
-    let shown = if made == "" { "" } else { "<div class=\"form\"><p>Your new token. It is shown only now.</p><label><span>Token</span><input readonly value=\"${e(made)}\"></label><label><span>Add it to Claude Code</span><input readonly value=\"claude mcp add --transport http buildyard ${e(url)}/mcp --header &quot;Authorization: Bearer ${e(made)}&quot;\"></label></div>" }
+    let line = "claude mcp add --transport http buildyard $url/mcp --header \"Authorization: Bearer $made\""
+    let shown = if made == "" { "" } else { "<div class=\"form\"><p>Your new token. It is shown only now.</p>${value("Token", made)}${value("Add it to Claude Code", line)}</div>" }
     let may = if allows(me.role, "member") { "<option value=\"build\">Read and start builds</option>" } else { "" }
-    "<section class=\"box\" id=\"tokens\"><h2><b>API tokens</b><span>For agents and programs</span></h2>$shown$list<form class=\"form\" method=\"post\" action=\"/settings/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\" autocomplete=\"off\"", "What will use it, such as Claude Code")}<label><span>Rights</span><select name=\"right\"><option value=\"read\">Read</option>$may</select><small>A token can never approve a deployment or change settings</small></label><label><span>Ends after</span><select name=\"days\"><option value=\"30\">30 days</option><option value=\"90\" selected>90 days</option><option value=\"365\">A year</option></select></label>${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>"
+    "<section class=\"box\" id=\"tokens\"><h2><b>API tokens</b><span>For agents and programs</span></h2>$shown${if list == "" { "" } else { "<div class=\"list\">$list</div>" }}<form class=\"form\" method=\"post\" action=\"/settings/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\" autocomplete=\"off\"", "What will use it, such as Claude Code")}<label><span>Rights</span><select name=\"right\"><option value=\"read\">Read</option>$may</select><small>A token can never approve a deployment or change settings</small></label><label><span>Ends after</span><select name=\"days\"><option value=\"30\">30 days</option><option value=\"90\" selected>90 days</option><option value=\"365\">A year</option></select></label>${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>"
 }
 
 /// `made` and `wrong` are about API tokens, and `why` and `done` about the password.

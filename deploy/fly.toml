@@ -1,0 +1,36 @@
+# The server on Fly.io, on the smallest machine. Runners connect to it from machines of yours.
+# docs/FLY.md has the steps. Change `app`, `primary_region` and the address first.
+app = "my-buildyard"
+primary_region = "fra"
+swap_size_mb = 256
+
+[build.args]
+  VERSION = "0.6.0"
+
+[env]
+  BUILDYARD_URL = "https://my-buildyard.fly.dev"
+  # After this much in a day, pages wait for the next day, and nobody can run up a bill.
+  BUILDYARD_TRAFFIC_MB = "500"
+
+[mounts]
+  source = "data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # It sleeps while no runner and no page is connected, and a push wakes it.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

@@ -12,7 +12,7 @@ priv struct Setting {
 }
 
 // `local` takes what `serve` takes.
-priv const SETTINGS: [Setting; 23] = [
+priv const SETTINGS: [Setting; 24] = [
     Setting { name: "BUILDYARD_URL", flag: "--url", of: "serve" }
     Setting { name: "BUILDYARD_PORT", flag: "--port", of: "serve" }
     Setting { name: "BUILDYARD_LISTEN", flag: "--listen", of: "serve" }
@@ -20,6 +20,7 @@ priv const SETTINGS: [Setting; 23] = [
     Setting { name: "BUILDYARD_RUNNERS", flag: "--runners", of: "serve" }
     Setting { name: "BUILDYARD_ALLOW_HOST", kind: .Switch, flag: "--allow-host", of: "serve runner" }
     Setting { name: "BUILDYARD_BLOCK_LAN", kind: .Switch, flag: "--block-lan", of: "serve runner" }
+    Setting { name: "BUILDYARD_TRAFFIC_MB" }
     Setting { name: "BUILDYARD_KEY", kind: .Secret }
     Setting { name: "BUILDYARD_PASSWORD_LOGIN", kind: .Switch }
     Setting { name: "BUILDYARD_GOOGLE_CLIENT_ID" }

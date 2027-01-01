@@ -6,11 +6,12 @@ pub const HOME: str = "https://gothammm.github.io/buildyard"
 priv struct Doc { file: str, slug: str, title: str, about: str }
 
 /// In the order of the navigation.
-priv const DOCS: [Doc; 8] = [
+priv const DOCS: [Doc; 9] = [
     Doc { file: "START", slug: "start", title: "Get started", about: "Install Buildyard and run your first build" }
     Doc { file: "PIPELINE", slug: "pipeline", title: "Pipeline file", about: "Every property of .buildyard/pipeline.yml, with examples and failure codes" }
     Doc { file: "TEAM", slug: "team", title: "Work with a server", about: "Webhooks, environments, approvals, roles and runners" }
     Doc { file: "SERVER", slug: "server", title: "Run a server", about: "Set up a Linux machine with TLS, backups and monitoring" }
+    Doc { file: "FLY", slug: "fly", title: "Run on Fly.io", about: "Put the server on a small cloud machine, with runners of your own" }
     Doc { file: "CONFIGURATION", slug: "configuration", title: "Configuration", about: "Every setting, the .env file, and login with Google and GitHub" }
     Doc { file: "COMMANDS", slug: "commands", title: "Commands", about: "Every command of the program, its options and exit status" }
     Doc { file: "API", slug: "api", title: "API", about: "Read builds, failures and logs as JSON, and start builds with a token" }
@@ -32,9 +33,6 @@ priv fn linked(text: str, markdown: bool) -> str {
 
 /// The list of contents that the file has for readers on GitHub. The navigation has it here.
 priv fn without_contents(text: str) -> str { std.text.join([l.clone() for l in text.split("\n") if !(l.starts_with("- [") && l.contains("](#"))], "\n") }
-
-/// Two sheets, and what became of it: one of the three shows.
-priv fn copying() -> str { "<span class=\"signs\"><svg class=\"icon sheets\" viewBox=\"0 0 16 16\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"currentColor\"><path d=\"M1 1h9v3H8V3H3v7h1v2H1z\"/><path fill-rule=\"evenodd\" d=\"M6 6h9v9H6zM8 8v5h5V8z\"/></svg>${yard.web.icon("passed")}${yard.web.icon("failed")}</span>" }
 
 /// Comments are quiet and keys are strong, in files and commands.
 priv fn coloured(html: str) -> str {
@@ -59,7 +57,7 @@ priv fn coloured(html: str) -> str {
             }
             lines.push(if rest == "" { code.clone() } else { "$code<i>$rest</i>" })
         }
-        out.push("<div class=\"code\"><button class=\"copy\" type=\"button\" aria-label=\"Copy\" title=\"Copy\" hidden>${copying()}</button><pre tabindex=\"0\"><code>${std.text.join(lines, "\n")}${p[end..]}".replace("</code></pre>", "</code></pre></div>"))
+        out.push("<div class=\"code\"><button class=\"copy\" type=\"button\" aria-label=\"Copy\" title=\"Copy\" hidden>${yard.web.copying()}</button><pre tabindex=\"0\"><code>${std.text.join(lines, "\n")}${p[end..]}".replace("</code></pre>", "</code></pre></div>"))
     }
     out
 }
@@ -100,7 +98,7 @@ priv fn doc_page(i: u64, html: str) -> str {
     let nav = side(d.slug, list, "../")
     let before = if i == 0 { "<span></span>" } else { "<a class=\"turn\" href=\"../${DOCS[i - 1].slug}/\" rel=\"prev\"><small>Previous</small><b>${DOCS[i - 1].title}</b></a>" }
     let after = if i + 1 == DOCS.len() { "" } else { "<a class=\"turn next\" href=\"../${DOCS[i + 1].slug}/\" rel=\"next\"><small>Next</small><b>${DOCS[i + 1].title}</b></a>" }
-    frame(d.title, d.about, "../../", "../${d.slug}.md", "<main class=\"doc\"><nav class=\"side\" aria-label=\"Docs\">$nav</nav><details class=\"box menu\"><summary>All docs</summary><nav aria-label=\"Docs\">$nav</nav></details><article><div class=\"top\"><h1>${d.title}</h1><div class=\"actions\"><button class=\"copy-page\" type=\"button\" data-from=\"../${d.slug}.md\" aria-label=\"Copy page\" hidden>${copying()}<span>Copy page</span></button><a class=\"button\" href=\"../${d.slug}.md\">Markdown</a></div></div>$html<div class=\"turns\">$before$after</div></article></main>")
+    frame(d.title, d.about, "../../", "../${d.slug}.md", "<main class=\"doc\"><nav class=\"side\" aria-label=\"Docs\">$nav</nav><details class=\"box menu\"><summary>All docs</summary><nav aria-label=\"Docs\">$nav</nav></details><article><div class=\"top\"><h1>${d.title}</h1><div class=\"actions\"><button class=\"copy-page\" type=\"button\" data-from=\"../${d.slug}.md\" aria-label=\"Copy page\" hidden>${yard.web.copying()}<span>Copy page</span></button><a class=\"button\" href=\"../${d.slug}.md\">Markdown</a></div></div>$html<div class=\"turns\">$before$after</div></article></main>")
 }
 
 priv fn hub() -> str {
