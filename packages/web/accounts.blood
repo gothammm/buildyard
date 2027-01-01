@@ -41,7 +41,7 @@ priv fn matches(password: str, stored: str) -> bool {
 }
 
 @derive(sql.Row)
-pub struct User { pub id: i64, pub name: str, password: str }
+pub struct User { pub id: i64, pub name: str, password: str, pub role: str }
 
 /// Why a name or a password cannot be used, or nothing.
 pub fn wrong_account(name: str, password: str) -> str {
@@ -52,11 +52,13 @@ pub fn wrong_account(name: str, password: str) -> str {
 }
 
 /// Adds a person, or gives the one with this name another password and ends their sessions. `who` does it, and `via` is page, command or server.
-pub fn set_account(name: str, password: str, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+/// `role` is for a new person. Without one, the first is an admin and the others are members.
+pub fn set_account(name: str, password: str, who: str, via: str, role: str = "") needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let salt = std.sys.Random.bytes(16) catch { _ => fail bl.Fail.Internal }
     let stored = sealed(password, salt)?
     let known = count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? > 0
-    let _ = acted("INSERT INTO users (name, password, created_ms) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, target: ("user", name.clone()) })?
+    let gets = if role != "" { role.clone() } else if has_users()? { "member" } else { "admin" }
+    let _ = acted("INSERT INTO users (name, password, role, created_ms) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.text(gets), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, target: ("user", name.clone()), facts: if known { [] } else { [told("Role", role_name(gets))] } })?
     let _ = change("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = ?)", [sql.text(name)])?
 }
 
@@ -74,7 +76,7 @@ pub fn log_in(name: str, password: str, device: str) -> str needs { sql.Db, bl.L
     let _ = change("DELETE FROM refused WHERE at_ms < ?", [sql.int(now - 900_000)])?
     let who = if device != "" { "device:$device" } else { "name:$name" }
     if count("SELECT count(*) AS n FROM refused WHERE name = ?", [sql.text(who)])? >= 5 || (device == "" && count("SELECT count(*) AS n FROM refused WHERE name LIKE 'name:%'", [])? >= 30) { fail .TooManyRequests }
-    let found = row_of<User>("SELECT id, name, password FROM users WHERE name = ?", [sql.text(name)])?
+    let found = row_of<User>("SELECT id, name, password, role FROM users WHERE name = ?", [sql.text(name)])?
     // An unknown name takes as long as a wrong password.
     let good = match found { .Some(u) => matches(password, u.password), .None => { let _ = matches(password, "argon2id$$$MEMORY_KIB$$$PASSES$$00000000000000000000000000000000$$00"); false } }
     if !good {
@@ -98,7 +100,7 @@ pub fn new_session(user: i64) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.
 
 pub fn person(key: str) -> Option<User> needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     if !is_secret(key) { return .None }
-    row_of<User>("SELECT u.id AS id, u.name AS name, u.password AS password FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.expires_ms > ?", [sql.text(hash(key)), sql.int(now_ms())])?
+    row_of<User>("SELECT u.id AS id, u.name AS name, u.password AS password, u.role AS role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.expires_ms > ?", [sql.text(hash(key)), sql.int(now_ms())])?
 }
 
 pub fn log_out(key: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = acted("DELETE FROM sessions WHERE id = ?", [sql.text(hash(key))], Act { who: who.clone(), action: "access.logout" })? }

@@ -506,6 +506,61 @@ test "every action is in the audit trail, once, with who did it" {
     }
 }
 
+test "each role can do what its level allows, and the server checks it, not only the page" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, t) = ready()?
+        let x = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        let at = "/p/${p.slug}"
+        // Posts that change nothing when they are let through: what they name does not exist.
+        let tries = [("member", "$at/start", "branch=-x"), ("member", "$at/99/cancel", ""), ("member", "$at/99/rebuild", ""), ("maintainer", "/new", "name=&repo="), ("maintainer", "$at/99/decide", ""), ("maintainer", "$at/environments/production", "branches="), ("maintainer", "$at/environments/production/set", "name="), ("maintainer", "$at/environments/none/drop", ""), ("maintainer", "$at/environments/none/delete", ""), ("admin", "/tokens", "name="), ("admin", "/tokens/99/remove", ""), ("admin", "/people", "name="), ("admin", "/people/99/role", "role=admin"), ("admin", "/people/99/password", ""), ("admin", "/people/99/remove", "")]
+        let looks = [("viewer", "/"), ("viewer", at.clone()), ("viewer", "$at/${b.number}"), ("viewer", "$at/environments/production"), ("viewer", "/runners"), ("viewer", "/settings"), ("viewer", "/api/pipelines/${p.slug}/builds"), ("maintainer", "/new"), ("maintainer", "$at/environments/new"), ("admin", "/people"), ("admin", "/audit"), ("admin", "/audit/file"), ("admin", "/api/audit")]
+        for r in ["admin", "maintainer", "member", "viewer"] {
+            set_account(r, KEY, "ada", "command", r)?
+            let key = log_in(r, KEY, "")?
+            let csrf = "csrf_token=${bl.csrf_token(bl.Session { id: key.clone(), data: "" })}"
+            for y in tries { let s = post(y.1, "$csrf&${y.2}", key).status; assert (s == 403) != allows(r, y.0) && s != 500 }
+            for y in looks { assert (get(y.1, key).status == 403) != allows(r, y.0) }
+            // Secrets of webhooks are for who can manage the pipeline, and nobody is offered what they cannot do.
+            let page = get(at, key).body
+            assert page.contains(hook_secret(SEALING, p)?) == allows(r, "maintainer") && page.contains("Start build") == allows(r, "member")
+            assert get("$at/${b.number}?step=deploy", key).body.contains("value=\"approve\"") == allows(r, "maintainer")
+            assert get("/runners", key).body.contains("Make token") == allows(r, "admin") && get("/", key).body.contains("href=\"/audit\"") == allows(r, "admin")
+            assert get("$at/environments/production", key).body.contains("<form") == allows(r, "maintainer")
+        }
+        assert !allows("admin", "nobody") && !allows("", "member") && !allows("owner", "member") && environment_of(x.id)?.is_some()
+    }
+}
+
+test "a person who is removed or gets another role feels it at once, and one admin always stays" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "command line", "command")?
+        let ada = log_in("ada", KEY, "")?
+        let csrf = "csrf_token=${bl.csrf_token(bl.Session { id: ada.clone(), data: "" })}"
+        let made = post("/people", "$csrf&name=eve&role=member", ada)
+        assert made.status == 200 && made.body.contains("Password of eve")
+        // The same name again does not change the password of eve.
+        let before = [m.clone() for m in members()? if m.name == "eve"]
+        let (a, v) = ([m.id for m in members()? if m.name == "ada"][0], before[0].id)
+        assert before[0].role == "member" && post("/people", "$csrf&name=eve&role=admin", ada).status == 422
+        assert post("/people", "$csrf&name=bob&role=owner", ada).status == 422 && members()?.len() == 2
+        set_account("eve", KEY, "ada", "page")?
+        let eve = log_in("eve", KEY, "")?
+        assert get("/audit", eve).status == 403
+        // The only admin can neither go nor step down.
+        assert post("/people/$a/remove", csrf, ada).status == 409 && post("/people/$a/role", "$csrf&role=viewer", ada).status == 409
+        assert post("/people/$v/role", "$csrf&role=admin", ada).status == 303 && get("/audit", eve).status == 200
+        assert post("/people/$a/role", "$csrf&role=viewer", ada).status == 303 && get("/audit", ada).status == 403
+        remove_person(a, "eve", "page")?
+        assert get("/", ada).status == 303 && (try log_in("ada", KEY, "")) is .Err(_) && members()?.len() == 1
+        // What she did is still there.
+        assert notes(Chosen { who: "ada" }, "", 50)?.rows.len() > 3
+        let all = actions(Chosen { group: "access" })?
+        assert all.contains("access.user_added") && all.contains("access.role_changed access.role_changed access.user_removed")
+    }
+}
+
 test "the database refuses to change the audit trail" {
     provide { World } {
         let _ = ready()?

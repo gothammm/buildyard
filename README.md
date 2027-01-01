@@ -20,6 +20,7 @@ The commands and the pipeline file can still change between versions.
 - **Parallel steps with clear order.** Set `concurrency`, and each step says with `depends_on` what it waits for. The build page draws it.
 - **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors, disk space and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
 - **Deployments with approval.** An environment has its own secrets and says which branches can deploy. A person sees the commands and the commit before they approve.
+- **Roles.** Viewers look, members build, maintainers approve and deploy, admins manage people and tokens.
 - **Secrets stay secret.** Encrypted, never shown again, hidden in logs, and only for the steps that name them.
 - **Audit trail.** Who started, approved, deployed or changed what, and when. Entries cannot be edited, and download as CSV.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
@@ -83,7 +84,7 @@ The server:
 ```
 buildyard local                        # a server and two runners on this computer
 buildyard serve --url https://ci.example.com --data /var/lib/buildyard
-buildyard user add ada                 # prints a password
+buildyard user add ada                 # the first person is an admin; prints a password
 BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --block-lan
 ```
 

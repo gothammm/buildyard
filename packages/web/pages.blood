@@ -50,12 +50,15 @@ priv fn ago(ms: i64, now: i64) -> str {
     if m < 1 { "just now" } else if m < 60 { "$m min ago" } else if m < 1_440 { "${m / 60} h ago" } else if m < 2_880 { "yesterday" } else { "${m / 1_440} days ago" }
 }
 
-pub struct Shell { pub title: str, pub name: str, pub here: str, pub live: str = "", pub theme: str = "" }
+pub struct Shell { pub title: str, pub name: str, pub here: str, pub live: str = "", pub theme: str = "", pub role: str = "" }
+
+/// Whether the person may do what needs this role. Only for what the page offers: the server checks each request by itself.
+priv fn Shell.can(s: Shell, least: str) -> bool { allows(s.role, least) }
 
 /// A whole page. Without a name nobody is logged in, and there is no navigation.
 pub fn page(s: Shell, body: str) -> str {
     let nav = ""
-    for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Audit", "/audit"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
+    for item in [("Pipelines", "/"), ("Runners", "/runners"), ("People", "/people"), ("Audit", "/audit"), ("Settings", "/settings")] { if (item.0 == "People" || item.0 == "Audit") && !s.can("admin") { continue }; nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
     let bar = if s.name == "" { "" } else { "<header class=\"bar\"><a class=\"home\" href=\"/\">$LOGO<b>Buildyard</b></a><nav>$nav</nav><span class=\"me\">${e(s.name)}</span></header>" }
     // The same page again cross-fades, and another one comes in: the browser tells them apart by this name.
     let called = "page-${slug_of(s.title)}"
@@ -101,7 +104,7 @@ pub fn home_page(s: Shell) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails 
         list.push("</a>")
     }
     if list == "" { list = "<div class=\"empty\"><b>No pipelines yet</b><p>A pipeline builds one Git repository that has a file .buildyard/pipeline.yml.</p></div>" }
-    page(s, "${heading("Pipelines", "<a class=\"button primary\" href=\"/new\">Add pipeline</a>", "")}<div class=\"box list\" data-part=\"list\">$list</div>")
+    page(s, "${heading("Pipelines", if s.can("maintainer") { "<a class=\"button primary\" href=\"/new\">Add pipeline</a>" } else { "" }, "")}<div class=\"box list\" data-part=\"list\">$list</div>")
 }
 
 pub struct NewForm { pub name: str = "", pub repo: str = "", pub branch: str = "main", pub queue: str = "default", pub why: str = "" }
@@ -120,7 +123,9 @@ pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str, curso
     for x in environments(p.id)? { places.push("<a class=\"row\" href=\"/p/${p.slug}/environments/${x.name}\"><span class=\"what\"><b>${e(x.name)}</b><small>Branches ${e(x.branches)} · ${if x.approval == 1 { "needs approval" } else { "no approval" }}</small></span>${now_there(p, x, now)?}</a>") }
     if places == "" { places = "<div class=\"empty\"><p>An environment is a place to deploy to, with secrets and the approval of a person.</p></div>" }
     let start = "<form class=\"start\" method=\"post\" action=\"/p/${p.slug}/start\">${token(csrf)}<label><span>Branch</span><input name=\"branch\" value=\"${e(p.default_branch)}\" required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"></label>${button("Start build", "Starting", "primary")}</form>"
-    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}<div class=\"box form\">$start${problem(why)}</div><div class=\"box\" data-part=\"list\"><div class=\"list\">$list</div>${pager("/p/${p.slug}?", found.newer, found.older, if found.rows.is_empty() { "" } else { "Builds ${found.rows[0].number} to ${found.rows[found.rows.len() - 1].number}" })}</div><section class=\"box\"><h2><b>Environments</b><a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a></h2><div class=\"list\">$places</div></section><details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>")
+    // It has the secret.
+    let hook = if s.can("maintainer") { "<details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>" } else { "" }
+    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}${if s.can("member") { "<div class=\"box form\">$start${problem(why)}</div>" } else { "" }}<div class=\"box\" data-part=\"list\"><div class=\"list\">$list</div>${pager("/p/${p.slug}?", found.newer, found.older, if found.rows.is_empty() { "" } else { "Builds ${found.rows[0].number} to ${found.rows[found.rows.len() - 1].number}" })}</div><section class=\"box\"><h2><b>Environments</b>${if s.can("maintainer") { "<a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a>" } else { "" }}</h2><div class=\"list\">$places</div></section>$hook")
 }
 
 // ── One build ──
@@ -255,7 +260,7 @@ pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: s
         }
     }
     let base = "/p/${p.slug}/${b.number}"
-    let act = if b.finished_ms == 0 { if b.cancel_ms > 0 { "<button class=\"danger\" disabled><span>Canceling</span></button>" } else { "<form method=\"post\" action=\"$base/cancel\">${token(csrf)}${button("Cancel build", "Canceling", "danger")}</form>" } } else { "<form method=\"post\" action=\"$base/rebuild\">${token(csrf)}${button("Rebuild", "Starting", "primary")}</form>" }
+    let act = if !s.can("member") { "" } else if b.finished_ms == 0 { if b.cancel_ms > 0 { "<button class=\"danger\" disabled><span>Canceling</span></button>" } else { "<form method=\"post\" action=\"$base/cancel\">${token(csrf)}${button("Cancel build", "Canceling", "danger")}</form>" } } else { "<form method=\"post\" action=\"$base/rebuild\">${token(csrf)}${button("Rebuild", "Starting", "primary")}</form>" }
     let download = if chosen.log_lines > 0 { "<a class=\"button quiet\" href=\"/jobs/${chosen.id}/log\" download>Download log</a>" } else { "" }
     let facts = "${status(b.state)}${timer(b.started_ms, b.finished_ms, now)}<a href=\"/p/${p.slug}\"><code>${e(p.slug)} #${b.number}</code></a><code>${e(b.branch)}</code>${if b.commit_sha == "" { "" } else { "<code>${e(b.commit_sha[0..7].clone())}</code>" }}<span>${e(b.author)}</span>"
     let lines = std.num.min(chosen.log_lines, MOST_LINES)
@@ -266,7 +271,7 @@ pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: s
     if chosen.environment != "" { about.push(chosen.environment.clone()) }
     if chosen.decided_by != "" { about.push("${if chosen.reason == "rejected" { "rejected" } else { "approved" }} by ${chosen.decided_by}") }
     if chosen.runner != "" { about.push(chosen.runner.clone()) }
-    page(s, "${heading(e(title_of(b)), "$download$act", facts)}${pipes(base, all, steps, chosen.id, now)}${approval(csrf, p, b, chosen, steps, key)?}${failure(p, chosen, steps)}<section class=\"box log-box\"><h2 data-part=\"panel\">${icon(chosen.state)}<b>${e(chosen.label)}</b><span>${e(std.text.join(about, " · "))}</span></h2><div data-part=\"log\">$log</div></section>")
+    page(s, "${heading(e(title_of(b)), "$download$act", facts)}${pipes(base, all, steps, chosen.id, now)}${approval(csrf, p, b, chosen, steps, key, s.can("maintainer"))?}${failure(p, chosen, steps)}<section class=\"box log-box\"><h2 data-part=\"panel\">${icon(chosen.state)}<b>${e(chosen.label)}</b><span>${e(std.text.join(about, " · "))}</span></h2><div data-part=\"log\">$log</div></section>")
 }
 
 /// Runners without work ask at least every 10 seconds, and the others send a sign of life as often.
@@ -288,7 +293,8 @@ pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str n
     let begin = r#"BUILDYARD_TOKEN="$(cat FILE)" buildyard runner --server "#
     begin.push(url)
     let shown = if made == "" { "" } else { "<section class=\"box form\"><h2><b>New token</b></h2><p>It is shown only now. Save it in a file on the machine of the runner.</p><label><span>Token</span><input readonly value=\"${e(made)}\"></label><label><span>Start the runner</span><input readonly value=\"${e(begin)}\"></label></section>" }
-    page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div><section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>")
+    let own = if s.can("admin") { "<section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>" } else { "" }
+    page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div>$own")
 }
 
 pub fn settings_page(s: Shell, csrf: str, why: str, done: bool) -> str {
@@ -313,7 +319,7 @@ priv fn now_there(p: Pipeline, x: Environment, now: i64) -> str needs { sql.Db, 
 priv fn fact(name: str, value: str) -> str { if value == "" { "" } else { "<div><dt>$name</dt><dd>$value</dd></div>" } }
 
 /// All that the approval covers. The hash of it goes back with the decision.
-priv fn approval(csrf: str, p: Pipeline, b: Build, j: Job, steps: Vec<yard.core.Step>, key: str) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+priv fn approval(csrf: str, p: Pipeline, b: Build, j: Job, steps: Vec<yard.core.Step>, key: str, may: bool) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
     if j.state != "blocked" { return "<div data-part=\"approval\"></div>" }
     let step = steps[j.place.to_u64()].clone()
     let place = ""
@@ -333,6 +339,7 @@ priv fn approval(csrf: str, p: Pipeline, b: Build, j: Job, steps: Vec<yard.core.
     let files = ""
     for d in step.depends_on { for f in steps[d].outputs { files.push("<code>${e(steps[d].key)}: ${e(f)}</code>") } }
     let facts = "${fact("Environment", place)}${fact("Deployed now", there)}${fact("Commit", "<code>${e(b.commit_sha)}</code> ${e(title_of(b))}")}${fact("Branch", "<code>${e(b.branch)}</code>")}${fact("Started by", e(if b.created_by == "" { b.source } else { b.created_by }))}${fact("Image", if step.on_host { "None, it runs on the machine without a sandbox" } else { "<code>${e(step.image.clone() ?? "")}</code>" })}${fact("Sandbox", if step.on_host { "" } else if j.isolation == "gvisor" { "gVisor" } else { "Docker or gVisor" })}${fact("Network", if step.network || step.on_host { "On" } else { "Off" })}${fact("Queue", e(j.queue))}${fact("Variables", values)}${fact("Secrets", hidden)}${fact("Files from steps before", files)}"
+    if !may { return "<div data-part=\"approval\"><section class=\"box approval\"><h2>${icon("blocked")}<b>${e(j.label)} waits for approval</b></h2><pre>$commands</pre><dl>$facts</dl><p class=\"form\">A maintainer or an admin decides.</p></section></div>" }
     "<div data-part=\"approval\"><section class=\"box approval\"><h2>${icon("blocked")}<b>Run ${e(j.label)}?</b></h2><pre>$commands</pre><dl>$facts</dl><form class=\"form\" method=\"post\" action=\"/p/${p.slug}/${b.number}/decide\">${token(csrf)}<input type=\"hidden\" name=\"job\" value=\"${j.id}\"><input type=\"hidden\" name=\"spec\" value=\"${spec_hash(b, j)?}\">${field("Note", "note", "", "maxlength=\"500\"", "Optional")}<div class=\"actions\">${choice("Approve", "Approving", "primary", "approve")}${choice("Reject", "Rejecting", "danger", "reject")}</div></form></section></div>"
 }
 
@@ -352,7 +359,7 @@ pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: s
     let list = ""
     for v in variables(x.id)? {
         let value = match shown_value(key, v)? { .Some(text) => "<code>${e(text)}</code>", .None => "Secret" }
-        list.push("<div class=\"row\"><span class=\"what\"><code>${e(v.name)}</code><small>$value</small></span><span class=\"when\"><small>${e(v.updated_by)}, ${ago(v.updated_ms, now)}</small></span><form method=\"post\" action=\"$base/drop\">${token(csrf)}<input type=\"hidden\" name=\"name\" value=\"${e(v.name)}\">${button("Delete", "Deleting", "danger")}</form></div>")
+        list.push("<div class=\"row\"><span class=\"what\"><code>${e(v.name)}</code><small>$value</small></span><span class=\"when\"><small>${e(v.updated_by)}, ${ago(v.updated_ms, now)}</small></span>${if s.can("maintainer") { "<form method=\"post\" action=\"$base/drop\">${token(csrf)}<input type=\"hidden\" name=\"name\" value=\"${e(v.name)}\">${button("Delete", "Deleting", "danger")}</form>" } else { "" }}</div>")
     }
     let runs = ""
     let found = deployments(x.id, cursor, 20)?
@@ -361,7 +368,10 @@ pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: s
         runs.push("<a class=\"row\" href=\"/p/${p.slug}/${b.number}?step=${e(j.step)}\">${status(j.state)}<span class=\"what\"><b>${e(title_of(b))}</b><small>#${b.number} · ${e(j.label)} · <code>${e(b.commit_sha[0..7].clone())}</code>${if j.decided_by == "" { "" } else { " · approved by ${e(j.decided_by)}" }}</small></span><span class=\"when\">${timer(j.started_ms, j.finished_ms, now)}<small>${ago(j.started_ms, now)}</small></span></a>")
     }
     if runs == "" { runs = "<div class=\"empty\"><p>Nothing was deployed yet</p></div>" }
-    page(s, "${heading(e(x.name), "", "<a href=\"/p/${p.slug}\">${e(p.name)}</a>${if x.url == "" { "" } else { "<a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}")}<section class=\"box\"><h2><b>Deployments</b></h2><div class=\"list\">$runs</div>${pager("$base?", found.newer, found.older, "")}</section><section class=\"box\"><h2><b>Variables and secrets</b></h2><div class=\"list\">$list</div><form class=\"form\" method=\"post\" action=\"$base/set\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"100\" $plain", "An existing name gets the new value")}<label><span>Value</span><textarea name=\"value\" required rows=\"3\" $plain></textarea></label>${check("Secret", "secret", true, "Encrypted, hidden in logs, never shown again, and only for steps that name it")}${problem(wrong)}<div class=\"actions\">${button("Set", "Setting", "primary")}</div></form></section><section class=\"box\"><h2><b>Rules</b></h2>$form</section><details class=\"box\"><summary>Delete this environment</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its variables and secrets are deleted too. This cannot be undone.</p><div class=\"actions\">${button("Delete ${e(x.name)}", "Deleting", "danger")}</div></form></details>")
+    let may = s.can("maintainer")
+    let adding = if may { "<form class=\"form\" method=\"post\" action=\"$base/set\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"100\" $plain", "An existing name gets the new value")}<label><span>Value</span><textarea name=\"value\" required rows=\"3\" $plain></textarea></label>${check("Secret", "secret", true, "Encrypted, hidden in logs, never shown again, and only for steps that name it")}${problem(wrong)}<div class=\"actions\">${button("Set", "Setting", "primary")}</div></form>" } else { "" }
+    let rules = if may { "<section class=\"box\"><h2><b>Rules</b></h2>$form</section><details class=\"box\"><summary>Delete this environment</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its variables and secrets are deleted too. This cannot be undone.</p><div class=\"actions\">${button("Delete ${e(x.name)}", "Deleting", "danger")}</div></form></details>" } else { "" }
+    page(s, "${heading(e(x.name), "", "<a href=\"/p/${p.slug}\">${e(p.name)}</a>${if x.url == "" { "" } else { "<a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}")}<section class=\"box\"><h2><b>Deployments</b></h2><div class=\"list\">$runs</div>${pager("$base?", found.newer, found.older, "")}</section><section class=\"box\"><h2><b>Variables and secrets</b></h2><div class=\"list\">$list</div>$adding</section>$rules")
 }
 
 // ── Audit trail ──

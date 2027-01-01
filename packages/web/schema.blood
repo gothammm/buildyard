@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }, bl.db.Migration { version: 6, name: "events in the audit trail", up: .Both(SIXTH) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }, bl.db.Migration { version: 6, name: "events in the audit trail", up: .Both(SIXTH) }, bl.db.Migration { version: 7, name: "roles", up: .Both(SEVENTH) }] }
 }
 
 priv const FIRST: str = r#"
@@ -98,4 +98,9 @@ UPDATE audit SET target_kind = 'user', target = substr(what, 16) WHERE action = 
 UPDATE audit SET target_kind = 'pipeline', target = pipeline WHERE action = 'pipeline.added';
 CREATE TRIGGER audit_no_change BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
 CREATE UNIQUE INDEX audit_event ON audit (event_id);
+"#
+
+// Before this, everybody could do everything, and that stays so until an admin changes it.
+priv const SEVENTH: str = r#"
+ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';
 "#

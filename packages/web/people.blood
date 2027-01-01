@@ -1,0 +1,79 @@
+/// The people who can log in, and what each may do.
+namespace yard.web
+
+/// From the least to the most. Each role can do what the ones before it can.
+pub const ROLES: [(str, str, str); 4] = [
+    ("viewer", "Viewer", "Sees pipelines, builds, logs and runners")
+    ("member", "Member", "Also starts, cancels and rebuilds")
+    ("maintainer", "Maintainer", "Also approves deployments, adds pipelines and manages environments and secrets")
+    ("admin", "Admin", "Also manages people and runner tokens, and sees the audit trail")
+]
+
+pub fn is_role(s: str) -> bool { for r in ROLES { if r.0 == s { return true } }; false }
+
+/// A role that this version does not know can do no more than the least one.
+priv fn rank(role: str) -> u64 { for i in 0..ROLES.len() { if ROLES[i].0 == role { return i } }; 0 }
+
+/// Whether somebody with the role `has` may do what needs `least`.
+pub fn allows(has: str, least: str) -> bool { is_role(least) && rank(has) >= rank(least) }
+
+priv fn role_name(role: str) -> str { ROLES[rank(role)].1.clone() }
+
+@derive(sql.Row)
+pub struct Member { pub id: i64, pub name: str, pub role: str, pub created_ms: i64 }
+
+pub fn members() -> Vec<Member> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Member>("SELECT id, name, role, created_ms FROM users ORDER BY name", [])? }
+
+priv fn member(id: i64) -> Member needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Member>("SELECT id, name, role, created_ms FROM users WHERE id = ?", [sql.int(id)])? ?? fail bl.Fail.NotFound }
+
+/// Takes effect with the next request of this person. 409 if nobody else is an admin.
+pub fn set_role(id: i64, role: str, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if !is_role(role) { fail bl.invalid("role", "does not exist") }
+    let m = member(id)?
+    if m.role == role { return }
+    let act = Act { who: who.clone(), via: via.clone(), action: "access.role_changed", target: ("user", m.name.clone()), facts: [Fact { name: "Role", value: role_name(role), was: .Some(role_name(m.role)) }] }
+    if !unless_last(id, act, "UPDATE users SET role = ? WHERE id = ?", [sql.text(role), sql.int(id)])? { fail .Conflict }
+}
+
+/// Ends the sessions of this person too. What they did stays in the audit trail. 409 if nobody else is an admin.
+pub fn remove_person(id: i64, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let m = member(id)?
+    let act = Act { who: who.clone(), via: via.clone(), action: "access.user_removed", target: ("user", m.name.clone()), facts: [told("Role", role_name(m.role))] }
+    if !unless_last(id, act, "DELETE FROM users WHERE id = ?", [sql.int(id)])? { fail .Conflict }
+}
+
+/// Runs a statement that takes the role from somebody, unless they are the only admin. Somebody must be left who can add people.
+priv fn unless_last(id: i64, a: Act, s: str, params: [sql.Val]) -> bool needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let others = sql.query_one<Number>("SELECT count(*) AS n FROM users WHERE role = 'admin' AND id <> ?", [sql.int(id)])?.n
+        if others == 0 && !sql.query_as<Number>("SELECT id AS n FROM users WHERE role = 'admin' AND id = ?", [sql.int(id)])?.is_empty() { false } else {
+            if s.starts_with("DELETE") { let _ = sql.exec("DELETE FROM sessions WHERE user_id = ?", [sql.int(id)])? }
+            if sql.exec(s, params)? > 0 { write(a, now)? }
+            true
+        }
+    } } catch { x => fail broken(x) }
+}
+
+/// A password that nobody else has seen. The person changes it on the page Settings.
+pub fn new_password() -> str needs { std.sys.Random } fails { bl.Fail } { std.enc.hex_str(std.sys.Random.bytes(12) catch { _ => fail bl.Fail.Internal }) }
+
+/// `made` is the name and the new password, shown once.
+pub fn people_page(s: Shell, csrf: str, made: (str, str), why: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    let list = ""
+    for m in members()? {
+        let you = if m.name == s.name { " · you" } else { "" }
+        list.push("<details class=\"event person\"><summary><span class=\"what\"><b>${e(m.name)}</b><small>${role_name(m.role)}$you</small></span><small>added ${ago(m.created_ms, now)}</small></summary><div class=\"form\"><form class=\"start\" method=\"post\" action=\"/people/${m.id}/role\">${token(csrf)}${role_choice(m.role)}${button("Save role", "Saving", "primary")}</form><div class=\"actions\"><form method=\"post\" action=\"/people/${m.id}/password\">${token(csrf)}${button("New password", "Making", "quiet")}</form><form method=\"post\" action=\"/people/${m.id}/remove\">${token(csrf)}${button("Remove ${e(m.name)}", "Removing", "danger")}</form></div><small>A new password or removal logs this person out everywhere.</small></div></details>")
+    }
+    let shown = if made.0 == "" { "" } else { "<section class=\"box form\"><h2><b>Password of ${e(made.0)}</b></h2><p>It is shown only now. Send it to them safely. They can change it under Settings.</p><label><span>Password</span><input readonly value=\"${e(made.1)}\"></label></section>" }
+    let roles = ""
+    for r in ROLES { roles.push("<div><dt>${r.1}</dt><dd>${r.2}</dd></div>") }
+    page(s, "${heading("People", "", "")}$shown${if why == "" { "" } else { "<div class=\"box form\">${problem(why)}</div>" }}<div class=\"box list\">$list</div><section class=\"box\"><h2><b>Add a person</b></h2><form class=\"form\" method=\"post\" action=\"/people\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\" autocomplete=\"off\"", "Small letters, digits, dots and dashes")}${role_choice("member")}<div class=\"actions\">${button("Add person", "Adding", "primary")}</div></form></section><section class=\"box roles\"><h2><b>Roles</b></h2><dl>$roles</dl></section>")
+}
+
+priv fn role_choice(now: str) -> str {
+    let out = ""
+    for r in ROLES { out.push("<option value=\"${r.0}\"${if r.0 == now { " selected" } else { "" }}>${r.1}</option>") }
+    "<label><span>Role</span><select name=\"role\">$out</select></label>"
+}

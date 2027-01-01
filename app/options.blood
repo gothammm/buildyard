@@ -9,7 +9,7 @@ pub enum Command {
     ClearCache
     Serve { o: ServeOptions }
     Work { o: WorkOptions }
-    AddUser { name: str, data: str, stdin: bool }
+    AddUser { name: str, data: str, stdin: bool, role: str }
 }
 
 /// The server. `local` is one with runners and with folders as repositories.
@@ -84,6 +84,8 @@ Options of runner:
 Options of user add:
   --data FOLDER             The folder of the database
   --stdin                   Read the password instead of making one
+  --role ROLE               viewer, member, maintainer or admin. Without it, the first person is an admin, others are members,
+                            and the role of somebody who is there stays
 
 Exit status of run: 0 passed, 1 failed, 2 invalid pipeline or command, 130 interrupted
 "#
@@ -108,9 +110,11 @@ pub fn read(args: [str]) -> Command fails { Usage } {
             if rest.len < 2 || rest[0] != "add" || rest[1].starts_with("-") { fail Usage { text: "use buildyard user add NAME" } }
             let data = ""
             let stdin = false
+            let role = ""
             let i: u64 = 2
-            while i < rest.len { match rest[i] { "--stdin" => stdin = true, "--data" => data = value_of(rest, mut i)?, a => fail Usage { text: "user add has no option $a" } }; i += 1 }
-            .AddUser { name: rest[1].clone(), data, stdin }
+            while i < rest.len { match rest[i] { "--stdin" => stdin = true, "--data" => data = value_of(rest, mut i)?, "--role" => role = value_of(rest, mut i)?, a => fail Usage { text: "user add has no option $a" } }; i += 1 }
+            if role != "" && !yard.web.is_role(role) { fail Usage { text: "--role must be viewer, member, maintainer or admin" } }
+            .AddUser { name: rest[1].clone(), data, stdin, role }
         }
         _ => fail Usage { text: "there is no command ${args[0]}" }
     }

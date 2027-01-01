@@ -2,7 +2,7 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, ApiAudit, ApiBuilds, ApiDeployments }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, People, AddPerson, SetRole, NewPassword, RemovePerson, ApiAudit, ApiBuilds, ApiDeployments }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
@@ -27,6 +27,11 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/runners", .Runners)
     .post("/tokens", .AddToken)
     .post("/tokens/{id}/remove", .RemoveToken)
+    .get("/people", .People)
+    .post("/people", .AddPerson)
+    .post("/people/{id}/role", .SetRole)
+    .post("/people/{id}/password", .NewPassword)
+    .post("/people/{id}/remove", .RemovePerson)
     .get("/audit", .Audit)
     .get("/audit/file", .AuditFile)
     .get("/api/audit", .ApiAudit)
@@ -123,6 +128,18 @@ priv fn given(form: bl.Form, name: str) -> str { (form.field(name) ?? "").trim()
 
 priv fn theme(req: bl.Req) -> str { match req.cookie("theme") ?? "" { "light" => "light", "dark" => "dark", _ => "" } }
 
+/// The least role that a page or an action needs. There is no rule for the rest on purpose: who adds a route has to decide.
+/// What is before the login or for runners never gets here, so nobody passes.
+priv fn least(r: Route) -> str {
+    match r {
+        .Home | .Pipe | .Show | .Env | .Log | .Rows | .Runners | .Events | .ApiBuilds | .ApiDeployments | .Settings | .Password | .Theme | .Logout => "viewer"
+        .Start | .Cancel | .Rebuild => "member"
+        .New | .DoNew | .Decide | .SaveEnv | .SetVariable | .DropVariable | .DropEnv => "maintainer"
+        .AddToken | .RemoveToken | .Audit | .AuditFile | .ApiAudit | .People | .AddPerson | .SetRole | .NewPassword | .RemovePerson => "admin"
+        .Login | .DoLogin | .File | .Hook | .Health | .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => "nobody"
+    }
+}
+
 priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let (route, req) = ROUTES.resolve(sent)?
     match route {
@@ -169,7 +186,12 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
     let req = bl.Req { session: .Some(session), ..req }
     let form = bl.Form { fields: [], files: [] }
     if !req.is_safe() { form = req.form()?; form.require_csrf(req)? }
-    let shell = Shell { title: "Pipelines", name: me.name.clone(), here: "Pipelines", live: "/events?of=all", theme: theme(req) }
+    let shell = Shell { title: "Pipelines", name: me.name.clone(), here: "Pipelines", live: "/events?of=all", theme: theme(req), role: me.role.clone() }
+    let needs_ = if route == .Env && req.param("env") == .Some("new") { "maintainer" } else { least(route) }
+    if !allows(me.role, needs_) {
+        if req.path.starts_with("/api/") || req.path.starts_with("/jobs/") { fail bl.Fail.Forbidden }
+        return bl.Resp.html(403, problem_page(Shell { title: "Not allowed", here: "", live: "", ..shell }, "Not allowed", "This needs the role ${role_name(needs_)}. Yours is ${role_name(me.role)}. An admin can change it."))
+    }
     let pipe: Option<Pipeline> = if req.param("slug") is .Some(s) { pipeline(s)? } else { .None }
     match route {
         .Home => return bl.Resp.html(200, home_page(shell)?)
@@ -195,6 +217,8 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             return bl.Resp.html(if wrong == "" { 200 } else { 422 }, runners_page(Shell { title: "Runners", here: "Runners", live: "", ..shell }, csrf, made, wrong, o.url)?)
         }
         .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; end_lost()?; return to("/runners") }
+        .People => return bl.Resp.html(200, people_page(Shell { title: "People", here: "People", live: "", ..shell }, csrf, ("", ""), "")?)
+        .AddPerson | .SetRole | .NewPassword | .RemovePerson => return for_people(route, req, form, me, csrf, Shell { title: "People", here: "People", live: "", ..shell })?
         .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
         .Audit | .AuditFile | .ApiAudit => {
             let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "", event: req.query("event") ?? "" }
@@ -291,6 +315,35 @@ priv fn limit(req: bl.Req) -> i64 fails { bl.Fail } {
     let n = std.num.parse_i64(req.query("limit") ?? "50") ?? fail bl.invalid("limit", "must be 1 to 100")
     if n < 1 || n > 100 { fail bl.invalid("limit", "must be 1 to 100") }
     n
+}
+
+priv fn for_people(route: Route, req: bl.Req, form: bl.Form, me: User, csrf: str, s: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let none = ("", "")
+    if route == .AddPerson {
+        let name = given(form, "name").lower()
+        let role = given(form, "role")
+        let key = new_password()?
+        let wrong = wrong_account(name, key)
+        if wrong == "" && !is_role(role) { wrong = "the role does not exist" }
+        // Otherwise this would change the password of somebody.
+        if wrong == "" && count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? > 0 { wrong = "there is a person with this name" }
+        if wrong != "" { return bl.Resp.html(422, people_page(s, csrf, none, "${wrong[0..1].upper()}${wrong[1..]}.")?) }
+        set_account(name, key, me.name, "page", role)?
+        return bl.Resp.html(200, people_page(s, csrf, (name, key), "")?)
+    }
+    let m = member(number(req.param("id"))?)?
+    if route == .NewPassword {
+        let key = new_password()?
+        set_account(m.name, key, me.name, "page")?
+        // Their own session has ended with this, and the page still shows the password.
+        return bl.Resp.html(200, people_page(s, csrf, (m.name.clone(), key), "")?)
+    }
+    let done = if route == .SetRole { try set_role(m.id, given(form, "role"), me.name, "page") } else { try remove_person(m.id, me.name, "page") }
+    match done {
+        .Ok(_) => to(if m.id == me.id { "/" } else { "/people" })
+        .Err(.Conflict) => bl.Resp.html(409, people_page(s, csrf, none, "${m.name} is the only admin. Make somebody else an admin first.")?)
+        .Err(f) => fail f.clone()
+    }
 }
 
 priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p: Pipeline, me: User, csrf: str, shell: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {

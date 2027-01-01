@@ -34,21 +34,29 @@ priv fn migrate() needs { sql.Db } fails { Stop } {
 
 priv fn password() -> str needs { std.sys.Random } fails { Stop } { std.enc.hex_str(std.sys.Random.bytes(12) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } }) }
 
-priv fn add_user(name: str, data: str, stdin: bool) -> u8 needs { std.sys.Host } fails { Stop } {
-    adding(name, data, stdin) catch {
+priv fn add_user(name: str, data: str, stdin: bool, role: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    adding(name, data, stdin, role) catch {
         Stop { code, text } => fail Stop { code, text: text.clone() }
         e => fail Stop { code: 1, text: "the database does not open: $e" }
     }
 }
 
-priv fn adding(name: str, data: str, stdin: bool) -> u8 needs { std.sys.Host } fails { Stop, sql.Error } {
+priv fn adding(name: str, data: str, stdin: bool, role: str) -> u8 needs { std.sys.Host } fails { Stop, sql.Error } {
     let folder = data_folder(data)?
     let key = if stdin { std.bytes.Bytes.into_str_lossy(std.sys.Stdio.read_all_bytes(1_000) catch { e => fail io(e) }).trim().clone() } else { password()? }
     let wrong = yard.web.wrong_account(name, key)
     if wrong != "" { fail Stop { code: 2, text: wrong } }
     provide { bl.Log.Stderr, sql.sqlite.Open("$folder/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
-        yard.web.set_account(name, key, "command line", "command") catch { f => fail lost(f) }
+        // Somebody who was there before keeps their role otherwise.
+        if role != "" { for m in yard.web.members() catch { f => fail lost(f) } { if m.name == name {
+            match try yard.web.set_role(m.id, role, "command line", "command") {
+                .Ok(_) => {}
+                .Err(.Conflict) => fail Stop { code: 1, text: "$name is the only admin. Make somebody else an admin first. Nothing was changed" }
+                .Err(f) => fail lost(f)
+            }
+        } } }
+        yard.web.set_account(name, key, "command line", "command", role) catch { f => fail lost(f) }
     }
     print(if stdin { "$name can log in\n" } else { "$name can log in with the password $key\n" })?
     0

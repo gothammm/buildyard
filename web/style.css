@@ -106,3 +106,5 @@ s { text-decoration: none } .b { font-weight: 600 } .dim { color: var(--muted) }
 @keyframes page-out { to { opacity: 0 } } @keyframes page-in { from { opacity: 0; transform: translateY(12px) } }
 @media (prefers-reduced-motion: reduce) { @view-transition { navigation: none } }
 @media (prefers-reduced-motion: reduce) { .icon.running path, .icon.canceling path { animation: breathe 2s infinite } .icon:is(.running, .canceling) path:nth-child(n) { animation-name: breathe } button, .button { transition: none } }
+.person summary > small { color: var(--muted) } .person .form { padding-top: 16px } .person .start { padding: 0 } .roles dl { display: block; padding: 12px 24px 20px } .roles dl div { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 16px; padding: 4px 0 } .roles dt { color: var(--ink); font-weight: 600 }
+@media (max-width: 759px) { .roles dl { padding: 12px 16px 16px } .roles dl div { grid-template-columns: 104px minmax(0, 1fr); gap: 12px } .bar nav { gap: 20px } .person .actions form, .person .actions button { flex: 1 } }
