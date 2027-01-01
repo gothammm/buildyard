@@ -1,0 +1,22 @@
+# Buildyard builds itself. The image is made with scripts/image/Dockerfile.
+concurrency: 2
+image: blood:0.0.28
+steps:
+  - key: test
+    run:
+      - blood check
+      - blood test
+    cache: [blood]
+    memory: 4g
+    depends_on: []
+  - key: build
+    run: blood build buildyard.main --release -o dist/buildyard
+    cache: [blood]
+    memory: 4g
+    outputs: [dist]
+    depends_on: []
+  - key: try
+    run:
+      - ./dist/buildyard --version
+      - ./dist/buildyard help
+    depends_on: [test, build]

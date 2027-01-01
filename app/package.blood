@@ -1,0 +1,7 @@
+/// The program `buildyard`.
+Package {
+    name: "buildyard"
+    version: "0.1.0"
+    entry: "buildyard.main"
+    deps: [Dep { name: "yard.core", caps: [] }, Dep { name: "yard.run" }]
+}

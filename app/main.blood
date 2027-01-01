@@ -1,0 +1,176 @@
+/// The program `buildyard`: reads the command line, asks the other packages to do the work, and prints.
+namespace buildyard
+
+pub const VERSION: str = "0.1.0"
+const FILE: str = ".buildyard/pipeline.yml"
+
+/// Ends the program early, with a sentence.
+priv struct Stop { code: u8, text: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let c = read(std.os.args()) catch { u => { std.sys.Stdio.eprintln("buildyard: ${u.text}. See buildyard help"); return 2 } }
+    try {
+        match c {
+            .Help => { print(HELP)?; 0 }
+            .Version => { print("buildyard $VERSION\n")?; 0 }
+            .Validate { json } => validate(json)?
+            .Run { o } => run(o)?
+            .ClearCache => clear_cache()?
+        }
+    } catch {
+        Stop { code, text } => { if !text.is_empty() { std.sys.Stdio.eprintln("buildyard: $text") }; code }
+    }
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Stop } {
+    // The reader of a pipe, such as head, may have seen enough.
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch { e => fail Stop { code: 1, text: "cannot write: ${std.sys.IoKind.message(e.kind)}" } }
+}
+
+priv fn io(e: std.sys.IoError) -> Stop { Stop { code: 1, text: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
+
+priv fn source() -> yard.run.Source needs { std.sys.Process } fails { Stop } {
+    yard.run.source("") catch {
+        yard.run.SourceError.NotGit { .. } => fail Stop { code: 2, text: "this folder is not in a Git repository" }
+        yard.run.SourceError.Failed { said } => fail Stop { code: 1, text: said.clone() }
+    }
+}
+
+@derive(std.Json)
+priv struct MistakeOut { file: str, line: u64, text: str }
+
+priv fn load(root: str, json: bool) -> yard.core.Pipeline needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let text = std.sys.Fs.read_text("$root/$FILE") catch {
+        std.sys.IoError { .. } => fail Stop { code: 2, text: "there is no $FILE in $root" }
+        std.Malformed { .. } => fail Stop { code: 2, text: "$FILE is not UTF-8 text" }
+    }
+    match try yard.core.parse(text) {
+        .Ok(p) => p
+        .Err(e) => {
+            for m in e.mistakes {
+                if json { print("${std.json.encode(MistakeOut { file: FILE, line: m.line, text: m.text.clone() })}\n")? }
+                else { std.sys.Stdio.eprintln(if m.line > 0 { "$FILE:${m.line}: ${m.text}" } else { "$FILE: ${m.text}" }) }
+            }
+            fail Stop { code: 2, text: "" }
+        }
+    }
+}
+
+priv fn validate(json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    let p = load(source()?.root, json)?
+    if !json { print("$FILE is valid: ${counted(p.steps.len(), "step")}\n")? }
+    0
+}
+
+priv fn counted(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+/// Where logs and snapshots are, outside of the project.
+priv fn state_folder() -> str needs { std.sys.Env } fails { Stop } {
+    if std.sys.Env.var_non_empty("BUILDYARD_HOME") is .Some(h) { return h.clone() }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail Stop { code: 1, text: "set HOME or BUILDYARD_HOME" } }
+    "$home/.cache/buildyard"
+}
+
+priv fn clear_cache() -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let prefix = "buildyard-${yard.run.short_hash(source()?.root)}-"
+    let all = yard.run.output_of("docker", ["volume", "ls", "--quiet", "--filter", "name=$prefix"], "") catch { _ => fail Stop { code: 1, text: "Docker is not running" } }
+    let names = [v.trim().clone() for v in all.lines() if v.starts_with(prefix)]
+    if names.len() > 0 {
+        let args: Vec<str> = ["volume", "rm"]
+        for n in names { args.push(n.clone()) }
+        let _ = yard.run.output_of("docker", args, "") catch { yard.run.SourceError.Failed { said } => fail Stop { code: 1, text: said.clone() }, _ => fail Stop { code: 1, text: "could not delete the caches" } }
+    }
+    print("Deleted ${counted(names.len(), "cache")}\n")?
+    0
+}
+
+/// The chosen steps and everything that they wait for.
+priv fn chosen(p: yard.core.Pipeline, names: Vec<str>) -> Vec<bool> fails { Stop } {
+    let on: Vec<bool> = Vec.filled<bool>(p.steps.len(), names.is_empty())
+    for name in names {
+        let found = false
+        for i in 0..p.steps.len() { if p.steps[i].key == name { on[i] = true; found = true } }
+        if !found { fail Stop { code: 2, text: "there is no step $name. Steps: ${std.text.join([s.key.clone() for s in p.steps], ", ")}" } }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..p.steps.len() { if on[i] { for d in p.steps[i].depends_on { if !on[d] { on[d] = true; changed = true } } } }
+    }
+    on
+}
+
+priv fn run(o: RunOptions) -> u8 needs { std.sys.Host } fails { Stop } {
+    let s = source()?
+    let p = load(s.root, o.json)?
+    let on = chosen(p, o.steps)?
+    let environments: Vec<(str, Vec<(str, str)>)> = []
+    for e in o.environments {
+        let text = std.sys.Fs.read_text(e.1) catch { _ => fail Stop { code: 2, text: "cannot read ${e.1}" } }
+        environments.push((e.0.clone(), yard.run.read_variables(text) catch { m => fail Stop { code: 2, text: "${e.1}:${m.line}: ${m.text}" } }))
+    }
+
+    let states: Vec<yard.core.State> = []
+    for i in 0..p.steps.len() { states.push(first_state(p.steps[i], on[i], s.branch, o)) }
+
+    let project = yard.run.short_hash(s.root)
+    let home = state_folder()?
+    let runs = "$home/$project"
+    std.sys.Fs.make_dir_all(runs) catch { e => fail io(e) }
+    // Two runs would write to the same caches at the same time.
+    let lock = std.sys.Fs.open("$runs/lock", .ReadWriteCreate) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail Stop { code: 1, text: "another run of this project is going on" } }
+
+    let id = std.text.show(std.sys.Clock.wall().ns / 1_000_000)
+    let folder = "$runs/$id"
+    keep_newest(runs, 9)
+    let code = "$folder/code"
+    yard.run.snapshot(s, code, o.clean) catch {
+        yard.run.SourceError.Failed { said } => fail Stop { code: 1, text: said.clone() }
+        yard.run.SourceError.NotGit { .. } => fail Stop { code: 1, text: "this folder is not in a Git repository" }
+    }
+    defer { std.sys.Fs.remove_tree(code) ?? () }
+    let found = yard.run.docker()
+    let plan = yard.run.Plan {
+        code: code.clone(), folder: folder.clone(), project, id
+        runtime: match found { .Some(f) => .Some(f.0), .None => .None }
+        allow_host: o.allow_host, cached: !o.no_cache, environments: move environments
+    }
+    let width: u64 = 0
+    for st in p.steps { width = std.num.max(width, st.key.len()) }
+    let keys = [st.key.clone() for st in p.steps]
+    let colour = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    let began = std.sys.Clock.now()
+    let reports = provide { Screen(keys.clone(), width, colour, o.json) } { yard.run.run(p, plan, mut states) catch { e => fail io(e) } }
+    let seconds = clock_text((std.sys.Clock.now() - began) / 1_000_000)
+    let canceled = false
+    for st in states { if st == (.Skipped { why: .Canceled }) { canceled = true } }
+    let good = yard.core.passed(states)
+    if !o.json { print(summary(p, reports, good, canceled, seconds, width, colour))? } else { print("${std.json.encode(EndOut { event: "end", result: if canceled { "canceled" } else if good { "passed" } else { "failed" }, ms: (std.sys.Clock.now() - began) / 1_000_000 })}\n")? }
+    if canceled { 130 } else if good { 0 } else { 1 }
+}
+
+/// Steps that this run leaves out from the beginning.
+priv fn first_state(step: yard.core.Step, on: bool, branch: str, o: RunOptions) -> yard.core.State {
+    if !on { return .Skipped { why: .NotChosen } }
+    if step.branches.len() > 0 {
+        let here = false
+        for rule in step.branches { if yard.core.branch_matches(rule, branch) { here = true } }
+        if !here { return .Skipped { why: .Branch } }
+    }
+    if step.environment is .Some(name) {
+        let given = false
+        for e in o.environments { if e.0 == name { given = true } }
+        if !given { return .Skipped { why: .Environment } }
+    }
+    if step.needs_approval && !o.approved.contains(step.key) { return .Skipped { why: .Approval } }
+    .Waiting
+}
+
+/// Deletes the folders of old runs, whose names are times.
+priv fn keep_newest(runs: str, n: u64) needs { std.sys.Fs } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(runs) ?? [] if e.kind == .Dir]
+    names.sort()
+    for i in 0..names.len() { if i + n < names.len() { std.sys.Fs.remove_tree("$runs/${names[i]}") ?? () } }
+}

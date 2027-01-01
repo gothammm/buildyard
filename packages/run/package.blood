@@ -1,0 +1,5 @@
+/// Runs the steps of a pipeline on this machine: snapshots, sandboxes, logs and limits.
+Package {
+    name: "yard.run"
+    deps: [Dep { name: "yard.core", caps: [] }]
+}

@@ -1,0 +1,94 @@
+namespace buildyard
+
+@derive(Eq, Show)
+pub enum Command {
+    Help
+    Version
+    Validate { json: bool }
+    Run { o: RunOptions }
+    ClearCache
+}
+
+@derive(Eq, Show)
+pub struct RunOptions {
+    pub steps: Vec<str> = []
+    pub clean: bool = false
+    pub json: bool = false
+    pub allow_host: bool = false
+    pub no_cache: bool = false
+    /// Name and file.
+    pub environments: Vec<(str, str)> = []
+    pub approved: Vec<str> = []
+}
+
+/// The command line cannot be understood.
+@derive(Eq, Show)
+pub struct Usage { pub text: str }
+
+pub const HELP: str = r#"Buildyard runs the pipeline of a project, each step in a sandbox of its own.
+
+Usage:
+  buildyard run [STEP...]   Run the pipeline of this folder, or some steps and what they wait for
+  buildyard validate        Check .buildyard/pipeline.yml
+  buildyard cache clear     Delete the caches of this project
+
+Options of run:
+  --clean                   Run the last commit, without your uncommitted changes
+  --no-cache                Run without the caches, and leave them as they are
+  --environment NAME=FILE   Also run the steps of an environment, with the variables in FILE
+  --approve STEP            Run a step that needs approval
+  --allow-host              Allow steps with sandbox: host to run on this machine
+  --json                    Print events as lines of JSON
+
+Exit status of run: 0 passed, 1 failed, 2 invalid pipeline or command, 130 interrupted
+"#
+
+pub fn read(args: [str]) -> Command fails { Usage } {
+    if args.len == 0 { return .Help }
+    let rest = args[1..]
+    for a in rest { if a == "--help" || a == "-h" { return .Help } }
+    match args[0] {
+        "help" | "--help" | "-h" => .Help
+        "--version" | "-V" | "version" => .Version
+        "validate" => {
+            let json = false
+            for a in rest { if a == "--json" { json = true } else { fail Usage { text: "validate does not take $a" } } }
+            .Validate { json }
+        }
+        "cache" => if rest.len == 1 && rest[0] == "clear" { .ClearCache } else { fail Usage { text: "use buildyard cache clear" } }
+        "run" => .Run { o: read_run(rest)? }
+        _ => fail Usage { text: "there is no command ${args[0]}" }
+    }
+}
+
+priv fn read_run(args: [str]) -> RunOptions fails { Usage } {
+    let o = RunOptions {}
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--clean" => { o.clean = true; continue }
+            "--json" => { o.json = true; continue }
+            "--allow-host" => { o.allow_host = true; continue }
+            "--no-cache" => { o.no_cache = true; continue }
+            _ => {}
+        }
+        if !a.starts_with("-") { o.steps.push(a); continue }
+        let eq = a.find("=") ?? a.len()
+        let name = a[0..eq].clone()
+        if name != "--environment" && name != "--approve" { fail Usage { text: "run has no option $a" } }
+        let value = if eq < a.len() { a[eq + 1..].clone() } else {
+            if i >= args.len { fail Usage { text: "$name needs a value" } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if name == "--approve" { o.approved.push(value); continue }
+        let at = value.find("=") ?? 0
+        if at == 0 || at + 1 == value.len() { fail Usage { text: "--environment must be NAME=FILE" } }
+        let file = value[at + 1..].clone()
+        let environment = value[0..at].clone()
+        o.environments.push((environment, file))
+    }
+    o
+}

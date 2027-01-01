@@ -1,0 +1,113 @@
+namespace buildyard
+
+@derive(std.Json)
+priv struct LineOut { event: str, step: str, text: str }
+
+@derive(std.Json)
+priv struct StepOut { event: str, step: str, result: str, code: str, happened: str, advice: str, command: str, log_line: u64, prepare_ms: u64, run_ms: u64, log: str }
+
+@derive(std.Json)
+pub struct EndOut { event: str, result: str, ms: u64 }
+
+priv fn put(text: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false }
+
+/// Shows a run: for people with the name of the step before each line, for programs as lines of JSON.
+pub layer Screen(move keys: Vec<str>, width: u64, colour: bool, json: bool): yard.run.View needs { std.sys.Stdio } {
+    fn show(e: yard.run.Event) {
+        match e {
+            .Started { step } => if json { put("${std.json.encode(LineOut { event: "start", step: keys[step].clone(), text: "" })}\n") }
+            .Line { step, text } => if json { put("${std.json.encode(LineOut { event: "line", step: keys[step].clone(), text: text.clone() })}\n") }
+                else { put("${painted(padded(keys[step], width), DIM, colour)}  $text${if colour { "\x1b[0m" } else { "" }}\n") }
+            .Finished { step, report } => if json { put("${std.json.encode(step_out(keys[step], report))}\n") }
+                else { put("${painted(padded(keys[step], width), DIM, colour)}  ${result_text(report, colour)}\n") }
+        }
+    }
+}
+
+const DIM: str = "2"
+const GREEN: str = "32"
+const RED: str = "31"
+
+priv fn painted(s: str, code: str, colour: bool) -> str { if colour { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+priv fn padded(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `4.2 s`, `0:42`, or `1:02:03` from an hour on.
+pub fn clock_text(ms: u64) -> str {
+    if ms < 10_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    let s = (ms + 500) / 1000
+    if s >= 3600 { return "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" }
+    "${s / 60}:${two(s % 60)}"
+}
+
+priv fn result_name(s: yard.core.State) -> str {
+    match s { .Passed => "passed", .Failed { .. } => "failed", .Skipped { why } => if why == .Canceled { "canceled" } else { "skipped" }, _ => "not run" }
+}
+
+priv fn result_text(r: yard.run.Report, colour: bool) -> str {
+    let time = if r.run_ms > 0 { " in ${clock_text(r.run_ms)}" } else { "" }
+    match r.state {
+        .Passed => painted("passed$time", GREEN, colour)
+        .Failed { soft } => painted("failed$time${if soft { ", which is allowed" } else { "" }}", RED, colour)
+        _ => result_name(r.state)
+    }
+}
+
+priv fn step_out(key: str, r: yard.run.Report) -> StepOut {
+    let w = match r.cause { .Some(c) => c.words(), .None => yard.core.Words { code: "", happened: "", advice: "" } }
+    StepOut {
+        event: "step", step: key.clone(), result: result_name(r.state), code: w.code.clone(), happened: w.happened.clone(), advice: w.advice.clone()
+        command: r.command.clone() ?? "", log_line: match r.error_line { .Some(e) => e.0, .None => 0 }
+        prepare_ms: r.prepare_ms, run_ms: r.run_ms, log: r.log.clone()
+    }
+}
+
+priv fn why_text(s: yard.core.Skip, step: yard.core.Step) -> str {
+    match s {
+        .Dependency => "a step before it did not pass"
+        .Branch => "not for this branch"
+        .Environment => "needs --environment ${step.environment.clone() ?? ""}=FILE"
+        .Approval => "needs --approve ${step.key}"
+        .Canceled => "canceled"
+        .NotChosen => "not chosen"
+    }
+}
+
+/// The end of a run: each step, and for each failure what happened and what to do.
+pub fn summary(p: yard.core.Pipeline, reports: Vec<yard.run.Report>, good: bool, canceled: bool, time: str, width: u64, colour: bool) -> str {
+    let out = "\n"
+    for i in 0..p.steps.len() {
+        let r = reports[i].clone()
+        if r.state == (.Skipped { why: .NotChosen }) { continue }
+        let more = match r.state {
+            .Skipped { why } => if why == .Canceled { "" } else { ": ${why_text(why, p.steps[i])}" }
+            _ => if r.prepare_ms >= 100 { ", ${clock_text(r.prepare_ms)} to prepare" } else { "" }
+        }
+        out.push("${padded(p.steps[i].key, width)}  ${result_text(r, colour)}$more\n")
+    }
+    for i in 0..p.steps.len() {
+        let r = reports[i].clone()
+        let .Some(c) = r.cause else { continue }
+        let w = c.words()
+        out.push("\n${painted("${p.steps[i].key}: ${w.happened}", RED, colour)} [${w.code}]\n")
+        if r.command is .Some(cmd) { out.push("  Command   ${first_line(cmd)}\n") }
+        if r.error_line is .Some(e) { out.push("  Log line  ${e.0}: ${e.1.trim()}${if colour { "\x1b[0m" } else { "" }}\n") }
+        if p.steps[i].run_line > 0 { out.push("  Defined   .buildyard/pipeline.yml:${p.steps[i].run_line}\n") }
+        if r.run_ms > 0 { out.push("  Log       ${r.log}\n") }
+        out.push("  ${w.advice}\n")
+    }
+    let last = if canceled { "Canceled after $time" } else if good { "Passed in $time" } else { "Failed after $time" }
+    out.push("\n${painted(last, if good && !canceled { GREEN } else { RED }, colour)}\n")
+    out
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = s.lines()
+    if lines.len() > 1 { "${lines[0]} ..." } else { s.clone() }
+}

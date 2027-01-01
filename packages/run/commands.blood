@@ -1,0 +1,114 @@
+namespace yard.run
+
+/// What keeps a step apart on this machine.
+@derive(Copy, Eq, Show)
+pub enum Runtime { Docker, DockerGvisor }
+
+/// One cache of a step: the volume and where it is mounted.
+pub struct Mount { pub volume: str, pub path: str }
+
+/// A text as one word of a shell script.
+pub fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The script that a sandbox runs. It notes the number of each command, from 1, before it starts, so that a failure can name it.
+/// Secrets are in here and not in the settings of the container, where `docker inspect` shows them.
+pub fn script(step: yard.core.Step, work: str, control: str, secrets: [(str, str)]) -> str {
+    let s = "set -e\ncd ${quoted(work)}\n"
+    for p in secrets { s.push("export ${p.0}=${quoted(p.1)}\n") }
+    for i in 0..step.run.len() {
+        let command = step.run[i].trim()
+        s.push("printf %s ${i + 1} > ${quoted("$control/at")}\n")
+        s.push("printf '%s\\n' ${quoted("$$ $command")}\n")
+        s.push("$command\n")
+    }
+    s
+}
+
+/// Files of the step are on volumes, because `docker cp` may not see what gVisor writes to the layer of the container.
+pub fn create_args(step: yard.core.Step, name: str, project: str, runtime: Runtime, mounts: [Mount]) -> Vec<str> {
+    let a: Vec<str> = ["create", "--name", name.clone(), "--label", "buildyard.project=$project", "--user", "0:0", "--init", "--log-driver", "none", "--workdir", "/work", "--entrypoint", "/bin/sh"]
+    if runtime == .DockerGvisor { a.push("--runtime=runsc") }
+    a.push("--memory=${step.memory_mib}m")
+    a.push("--memory-swap=${step.memory_mib}m")
+    a.push("--cpus=${step.cpus}")
+    a.push("--pids-limit=1024")
+    a.push("--cap-drop=ALL")
+    for c in ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"] { a.push("--cap-add=$c") }
+    a.push("--security-opt=no-new-privileges")
+    if !step.network { a.push("--network=none") }
+    for v in ["HOME=/root", "CI=true", "TINI_KILL_PROCESS_GROUP=1"] { a.push("--env"); a.push(v.clone()) }
+    for p in step.env { a.push("--env"); a.push("${p.0}=${p.1}") }
+    for v in ["/work", "/buildyard"] { a.push("--volume"); a.push(v.clone()) }
+    for m in mounts { a.push("--volume"); a.push("${m.volume}:${m.path}") }
+    a.push(step.image.clone() ?? "")
+    a.push("/buildyard/step.sh")
+    a
+}
+
+/// The name of the volume for a cache. Each step has its own, so that steps that run at the same time never write to the same one.
+pub fn volume_name(project: str, step: str, path: str) -> str { "buildyard-$project-$step-${short_hash(path)}" }
+
+/// 12 hex digits of the SHA-256.
+pub fn short_hash(s: str) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(s))
+    hex[0..12].clone()
+}
+
+/// The values of secrets, replaced. Short ones would hide half of the log.
+pub fn masked(line: str, secrets: [(str, str)]) -> str {
+    let out = line.clone()
+    for p in secrets {
+        for part in p.1.split("\n") { if part.trim().len() >= 4 { out = out.replace(part.trim(), "[${p.0}]") } }
+    }
+    out
+}
+
+/// A line of a log as it may go to a terminal: colours stay, and everything else that could control it is left out. Of a line that a
+/// program drew several times, the last drawing.
+pub fn printable(line: [u8]) -> str {
+    let end = line.len
+    while end > 0 && line[end - 1] == 13 { end -= 1 }
+    let from: u64 = 0
+    for i in 0..end { if line[i] == 13 { from = i + 1 } }
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < end {
+        let b = line[i]
+        if b != 27 {
+            if b == 9 || (b >= 32 && b != 127) { out.push_byte(b) }
+            i += 1
+            continue
+        }
+        let j = i + 1
+        if j < end && line[j] == 91 {
+            j += 1
+            while j < end && line[j] >= 32 && line[j] < 64 { j += 1 }
+            if j < end && line[j] == 109 { out.push_bytes(line[i..j + 1]) }
+            i = std.num.min(j + 1, end)
+        } else if j < end && line[j] == 93 {
+            // A title or a link, until BEL or ESC \.
+            while j < end && line[j] != 7 && line[j] != 27 { j += 1 }
+            i = if j < end && line[j] == 27 { std.num.min(j + 2, end) } else { std.num.min(j + 1, end) }
+        } else { i = std.num.min(j + 1, end) }
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// `NAME=VALUE` lines of the file of an environment. Empty lines and lines with `#` do not count; quotes around a value are left out.
+pub fn read_variables(text: str) -> Vec<(str, str)> fails { yard.core.Mistake } {
+    let out: Vec<(str, str)> = []
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find("=") ?? 0
+        if at == 0 { fail yard.core.Mistake { line: n, text: "must be NAME=VALUE" } }
+        let name = line[0..at].trim().clone()
+        if !yard.core.is_variable(name) { fail yard.core.Mistake { line: n, text: "\"$name\" is not a name for a variable" } }
+        let value = line[at + 1..].trim().clone()
+        if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) { value = value[1..value.len() - 1].clone() }
+        out.push((name, value))
+    }
+    out
+}

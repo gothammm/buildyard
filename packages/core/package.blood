@@ -1,0 +1,6 @@
+/// The pipeline file, the order of its steps, and the words for what went wrong. Pure: no files, clock or processes.
+Package {
+    name: "yard.core"
+    caps: []
+    deps: [Dep { name: "yaml", source: .Blood, caps: [] }]
+}

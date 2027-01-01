@@ -1,0 +1,43 @@
+namespace yard.run
+
+priv fn step(more: str) -> yard.core.Step fails { yard.core.Invalid } {
+    yard.core.parse("image: alpine\nsteps:\n  - key: a\n    run: [\"echo 'a b'\", make]\n$more")?.steps[0].clone()
+}
+
+test "the sandbox has the limits and no more rights than it needs" {
+    let a = create_args(step("    memory: 1g\n    network: none\n    env: {A: \"b c\"}\n")?, "n", "p", .DockerGvisor, [Mount { volume: "v", path: "/root/.npm" }])
+    for part in ["--memory=1024m", "--memory-swap=1024m", "--cpus=2", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--runtime=runsc", "A=b c", "v:/root/.npm"] { assert a.contains(part) }
+    assert !a.contains("--privileged")
+    assert a[a.len() - 2] == "alpine"
+}
+
+test "secrets are only in the script" {
+    let s = step("")?
+    assert !std.text.join(create_args(s, "n", "p", .Docker, []), " ").contains("hunter2")
+    let text = script(s, "/work", "/buildyard", [("TOKEN", "hunter2'x")])
+    assert text.contains("export TOKEN='hunter2'\\''x'\n")
+    assert text.contains("printf %s 2 > '/buildyard/at'\nprintf '%s\\n' '$$ make'\nmake\n")
+    assert masked("a hunter2'x b", [("TOKEN", "hunter2'x")]) == "a [TOKEN] b"
+    assert masked("abc", [("T", "b")]) == "abc"
+}
+
+test "a log cannot control the terminal" {
+    assert printable("10 %\r20 %\r") == "20 %"
+    assert printable("\x1b[31mred\x1b[0m") == "\x1b[31mred\x1b[0m"
+    assert printable("a\x1b]52;c;eA==\x07b") == "ab"
+    assert printable("a\x1b]8;;http://x\x1b\\b") == "ab"
+    assert printable("a\x1b[2Jb\x07\x1bcd") == "abd"
+    assert printable("\x1b[") == ""
+    assert printable("\x1b") == ""
+}
+
+test "the file of an environment" {
+    assert read_variables("# x\n\nA=1\n B = \"two words\" \nC=a=b\n")? == [("A", "1"), ("B", "two words"), ("C", "a=b")]
+    assert (try read_variables("A=1\nnope")) is .Err(_)
+    assert (try read_variables("1A=1")) is .Err(_)
+}
+
+test "volumes of two steps differ" {
+    assert volume_name("p", "a", "/x") != volume_name("p", "b", "/x")
+    assert short_hash("x").len() == 12
+}

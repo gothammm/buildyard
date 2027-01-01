@@ -1,0 +1,50 @@
+namespace yard.run
+
+/// What Git says about the folder of the project.
+pub struct Source { pub root: str, pub branch: str, pub commit: str }
+
+pub enum SourceError { NotGit { folder: str }, Failed { said: str } }
+
+/// Runs a program in `folder` and returns its output.
+pub fn output_of(program: str, args: [str], folder: str) -> str needs { std.sys.Process } fails { SourceError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !folder.is_empty() { std.sys.in_dir(mut cmd, folder) }
+    let o = std.sys.Process.run_status(cmd) catch { e => fail .Failed { said: "$program: ${std.sys.IoKind.message(e.kind)}" } }
+    if o.status is .Code { code } && code == 0 { return o.stdout.clone() }
+    fail .Failed { said: "$program: ${o.stderr.trim()}" }
+}
+
+pub fn source(folder: str) -> Source needs { std.sys.Process } fails { SourceError } {
+    let root = output_of("git", ["rev-parse", "--show-toplevel"], folder) catch { _ => fail .NotGit { folder: folder.clone() } }
+    Source {
+        root: root.trim().clone()
+        // Both are empty in a repository without a commit.
+        branch: (output_of("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], folder) ?? "").trim().clone()
+        commit: (output_of("git", ["rev-parse", "--quiet", "--verify", "HEAD"], folder) ?? "").trim().clone()
+    }
+}
+
+/// Copies the code to `to`: the files that Git knows or would add, as they are now. With `clean`, the last commit.
+pub fn snapshot(s: Source, to: str, clean: bool) needs { std.sys.Fs, std.sys.Process } fails { SourceError } {
+    let archive = "$to.tar"
+    std.sys.Fs.make_dir_all(to) catch { e => fail .Failed { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
+    if clean { let _ = output_of("git", ["archive", "--format=tar", "--output=$archive", "HEAD"], s.root)? } else {
+        let names = output_of("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], s.root)?
+        // Git also names files that were deleted and not committed yet.
+        let there: Vec<str> = []
+        for name in names.split("\0") { if !name.is_empty() && (try std.sys.Fs.lstat("${s.root}/$name")) is .Ok(_) { there.push(name.clone()) } }
+        std.sys.write_text("$to.list", std.text.join(there, "\0")) catch { e => fail .Failed { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
+        let _ = output_of("tar", ["-cf", archive.clone(), "--null", "-T", "$to.list"], s.root)?
+        std.sys.Fs.remove("$to.list") ?? ()
+    }
+    let _ = output_of("tar", ["-xf", archive.clone(), "-C", to.clone()], "")?
+    std.sys.Fs.remove(archive) ?? ()
+}
+
+/// What Docker on this machine offers. `.None` if it does not answer.
+pub fn docker() -> Option<(Runtime, str)> needs { std.sys.Process } {
+    let said = output_of("docker", ["info", "--format", "{{.OSType}}/{{.Architecture}} {{range $$name, $$r := .Runtimes}}{{$$name}} {{end}}"], "") catch { _ => return .None }
+    let words = said.trim().split(" ")
+    .Some((if words.contains("runsc") { .DockerGvisor } else { .Docker }, words[0].clone()))
+}

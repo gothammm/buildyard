@@ -1,0 +1,59 @@
+namespace yard.core
+
+/// The exact cause of a failed step, as facts. `words` makes the sentences.
+@derive(Eq, Show)
+pub enum Cause {
+    Exit { status: u64 }
+    CommandNotFound { image: str }
+    Signal { number: u64 }
+    OutOfMemory { limit_mib: u64 }
+    Timeout { minutes: u64 }
+    OutputMissing { path: str }
+    SecretMissing { name: str }
+    ImagePull { image: str, said: str }
+    SandboxStart { said: str }
+    SandboxDenied { said: str }
+    RunnerError { said: str }
+}
+
+/// What people and agents see: a code that never changes, what happened, and what to do.
+@derive(Eq, Show)
+pub struct Words { pub code: str, pub happened: str, pub advice: str }
+
+pub fn Cause.words(c: Cause) -> Words {
+    match c {
+        .Exit { status } => Words { code: "exit", happened: "The command ended with exit status $status.", advice: "Correct the command or what it tests." }
+        .CommandNotFound { image } => Words { code: "command_not_found", happened: "Exit status 127: a program was not found in $image.", advice: "Use an image that contains it, or install it in an earlier command." }
+        .Signal { number } => Words { code: "signal", happened: "The command was ended by signal $number${signal_name(number)}.", advice: "See the end of the log." }
+        .OutOfMemory { limit_mib } => Words { code: "oom", happened: "The step used more than its $limit_mib MiB of memory.", advice: "Raise memory in the step." }
+        .Timeout { minutes } => Words { code: "timeout", happened: "The step passed its limit of $minutes ${if minutes == 1 { "minute" } else { "minutes" }}.", advice: "Find out what waits, or raise timeout in the step." }
+        .OutputMissing { path } => Words { code: "output_missing", happened: "The commands passed, but $path does not exist.", advice: "Correct outputs, or the command that writes it." }
+        .SecretMissing { name } => Words { code: "secret_missing", happened: "$name is not set.", advice: "Add it to the file of the environment." }
+        .ImagePull { image, said } => Words { code: "image_pull", happened: "Could not pull $image: $said", advice: "Correct image in the pipeline file, or log in to the registry." }
+        .SandboxStart { said } => Words { code: "sandbox_start", happened: "The sandbox did not start: $said", advice: "The commands did not run. Check Docker on this machine." }
+        .SandboxDenied { said } => Words { code: "sandbox_denied", happened: said.clone(), advice: "Ask for less in the step, or allow it on this machine." }
+        .RunnerError { said } => Words { code: "runner_error", happened: said.clone(), advice: "This is a problem of the machine, not of the step." }
+    }
+}
+
+priv fn signal_name(n: u64) -> str {
+    match n { 2 => " (INT)", 4 => " (ILL)", 6 => " (ABRT)", 7 => " (BUS)", 8 => " (FPE)", 9 => " (KILL)", 11 => " (SEGV)", 13 => " (PIPE)", 15 => " (TERM)", _ => "" }
+}
+
+/// What the end of a sandbox means. A shell reports a signal as 128 and its number.
+pub fn cause_of(status: u64, out_of_memory: bool, step: Step) -> Cause {
+    if out_of_memory { return .OutOfMemory { limit_mib: step.memory_mib } }
+    if status == 127 { return .CommandNotFound { image: step.image.clone() ?? "this machine" } }
+    if status > 128 && status < 160 { return .Signal { number: status - 128 } }
+    .Exit { status }
+}
+
+/// The first of `lines` that looks like an error, as a guess.
+pub fn error_line(lines: [str]) -> Option<u64> {
+    for i in 0..lines.len {
+        let low = std.text.ascii_lower_str(lines[i])
+        let t = low.trim()
+        if t.starts_with("error") || t.starts_with("fail") || t.starts_with("fatal") || t.starts_with("panic") || t.starts_with("e: ") || t.contains("error:") || t.contains("error[") || t.contains("not found") || t.contains("assertion failed") || t.contains("traceback") { return .Some(i) }
+    }
+    .None
+}

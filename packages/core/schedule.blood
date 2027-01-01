@@ -1,0 +1,76 @@
+namespace yard.core
+
+/// Why a step was not run. Not a failure.
+@derive(Copy, Eq, Show)
+pub enum Skip { Dependency, Branch, Environment, Approval, Canceled, NotChosen }
+
+@derive(Copy, Eq, Show)
+pub enum State { Waiting, Queued, Running, Passed, Failed { soft: bool }, Skipped { why: Skip } }
+
+pub fn State.is_final(s: State) -> bool { match s { .Waiting | .Queued | .Running => false, .Passed | .Failed { .. } | .Skipped { .. } => true } }
+
+/// What a dependency says about the steps that wait for it.
+@derive(Copy, Eq)
+priv enum Answer { Wait, Go, Stop }
+
+priv fn answer(s: State) -> Answer {
+    match s {
+        .Waiting | .Queued | .Running => .Wait
+        .Passed => .Go
+        .Failed { soft } => if soft { .Go } else { .Stop }
+        // A step that is not for this branch does not hold up the others.
+        .Skipped { why } => if why == .Branch { .Go } else { .Stop }
+    }
+}
+
+/// Moves waiting steps on as far as their dependencies allow. `cancel` ends everything that has not started.
+pub fn advance(steps: Vec<Step>, mut states: Vec<State>, cancel: bool) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..steps.len() {
+            if cancel && (states[i] == .Waiting || states[i] == .Queued) { states[i] = .Skipped { why: .Canceled }; changed = true; continue }
+            if states[i] != .Waiting { continue }
+            let all: Answer = .Go
+            for d in steps[i].depends_on {
+                match answer(states[d]) {
+                    .Stop => { all = .Stop; break }
+                    .Wait => all = .Wait
+                    .Go => {}
+                }
+            }
+            match all {
+                .Go => { states[i] = .Queued; changed = true }
+                .Stop => { states[i] = .Skipped { why: .Dependency }; changed = true }
+                .Wait => {}
+            }
+        }
+    }
+}
+
+/// The queued steps that may start now, in the order of the file.
+pub fn claimable(states: Vec<State>, limit: u64) -> Vec<u64> {
+    let running: u64 = 0
+    for s in states { if s == .Running { running += 1 } }
+    let out: Vec<u64> = []
+    for i in 0..states.len() { if states[i] == .Queued && running + out.len() < limit { out.push(i) } }
+    out
+}
+
+/// Whether the build as a whole passed. What was skipped behind a failure does not count: the failure does.
+pub fn passed(states: Vec<State>) -> bool {
+    for s in states {
+        match s {
+            .Failed { soft } => if !soft { return false }
+            .Skipped { why } => if why == .Canceled { return false }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether a branch matches a rule: the same name, or `release/*` for all that begin so.
+pub fn branch_matches(rule: str, branch: str) -> bool {
+    if rule.ends_with("*") { return branch.starts_with(rule[0..rule.len() - 1]) }
+    rule == branch
+}

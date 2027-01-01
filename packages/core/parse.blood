@@ -1,0 +1,369 @@
+namespace yard.core
+
+const TOP_KEYS: [str; 5] = ["concurrency", "image", "env", "isolation", "steps"]
+const STEP_KEYS: [str; 21] = [
+    "key", "label", "run", "image", "depends_on", "env", "soft_fail", "branches", "environment", "secrets", "approval",
+    "queue", "system", "timeout", "memory", "cpus", "network", "sandbox", "isolation", "outputs", "cache"
+]
+
+/// Reads a file, and collects every mistake instead of stopping at the first.
+priv struct Reader { doc: yaml.Doc, lines: Lines, mistakes: Vec<Mistake> }
+
+priv fn Reader.wrong(mut r: Reader, line: u64, text: str) { r.mistakes.push(Mistake { line, text: text.clone() }) }
+
+/// The pipeline in `text`, or everything that is wrong with it.
+pub fn parse(text: str) -> Pipeline fails { Invalid } {
+    if text.len() > MAX_FILE_BYTES { fail one(0, "the file has ${text.len()} bytes; the limit is $MAX_FILE_BYTES") }
+    let options = yaml.Options { max_depth: 12, max_nodes: 20_000, max_alias_expansions: 0, allow_duplicate_keys: false, ..yaml.Options.default() }
+    let doc = yaml.parse_with(text, options) catch { e => fail one(e.line, "not valid YAML: ${e.msg}") }
+    let .Some(root) = doc.root_id() else { fail one(0, "the file is empty. It needs steps") }
+    if doc.kind(root) != .Map { fail one(1, "the file must have keys at the top, such as steps") }
+    let r = Reader { doc: move doc, lines: Lines.of(text), mistakes: [] }
+    if r.has_references(root) { fail one(0, "anchors, aliases and tags are not supported") }
+    r.known_keys(root, TOP_KEYS, 0, .None)
+
+    let concurrency = r.number(root, "concurrency", r.lines.top("concurrency"), 1, MAX_CONCURRENCY) ?? 1
+    let image = r.text(root, "image", r.lines.top("image"))
+    let env = r.pairs(root, "env", r.lines.top("env"))
+    let isolation = r.isolation(root, r.lines.top("isolation"))
+
+    let steps: Vec<Step> = []
+    let names: Vec<Option<Vec<str>>> = []
+    let list = r.doc.get(root, "steps")
+    let steps_line = r.lines.top("steps")
+    if list is .Some(id) && r.doc.kind(id) == .Seq && r.doc.child_count(id) > 0 {
+        let count = r.doc.child_count(id)
+        if count > MAX_STEPS { fail one(steps_line, "$count steps; the limit is $MAX_STEPS") }
+        for i in 0..count {
+            let .Some(s) = r.doc.at(id, i) else { continue }
+            if r.doc.kind(s) != .Map { r.wrong(r.lines.step(i), "a step must have keys, such as key and run"); continue }
+            names.push(r.names(s, "depends_on", r.lines.step_key(i, "depends_on")))
+            steps.push(r.step(s, i, image, env, isolation))
+        }
+    } else {
+        r.wrong(steps_line, "steps must be a list with at least one step")
+    }
+    r.order(mut steps, names, concurrency)
+    if r.mistakes.len() > 0 {
+        let found = std.mem.take(mut r.mistakes)
+        found.sort_by { (a: Mistake, b: Mistake) -> Ordering => a.line.cmp(b.line) }
+        fail Invalid { mistakes: move found }
+    }
+    Pipeline { concurrency, steps: move steps }
+}
+
+priv fn one(line: u64, text: str) -> Invalid { Invalid { mistakes: [Mistake { line, text: text.clone() }] } }
+
+priv fn Reader.has_references(r: Reader, id: yaml.NodeId) -> bool {
+    if r.doc.kind(id) == .Alias || r.doc.anchor(id).is_some() || r.doc.tag(id).is_some() { return true }
+    let next = r.doc.first_child(id)
+    while next is .Some(c) {
+        if r.has_references(c) { return true }
+        next = r.doc.next_child(id, c)
+    }
+    false
+}
+
+/// The keys of a map, which are its even children.
+priv fn Reader.keys(r: Reader, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let next = r.doc.first_child(id)
+    let is_key = true
+    while next is .Some(c) {
+        if is_key { out.push(r.doc.as_str(c) ?? "") }
+        is_key = !is_key
+        next = r.doc.next_child(id, c)
+    }
+    out
+}
+
+priv fn Reader.known_keys(mut r: Reader, id: yaml.NodeId, known: [str], line: u64, step: Option<u64>) {
+    for k in r.keys(id) {
+        if contains(known, k) { continue }
+        let at = match step { .Some(i) => r.lines.step_key(i, k), .None => std.num.max(line, r.lines.top(k)) }
+        let hint = match k { "needs" => ". Write depends_on", "commands" | "command" => ". Write run", _ => "" }
+        r.wrong(at, "unknown key \"$k\"$hint")
+    }
+}
+
+priv fn contains(list: [str], x: str) -> bool {
+    for s in list { if s == x { return true } }
+    false
+}
+
+priv fn Reader.text(mut r: Reader, id: yaml.NodeId, key: str, line: u64) -> Option<str> {
+    let .Some(v) = r.doc.get(id, key) else { return .None }
+    let s = if r.doc.kind(v) == .Scalar { r.doc.as_str(v) ?? "" } else { "" }
+    if s.trim().is_empty() { r.wrong(line, "$key must be a text"); return .None }
+    .Some(s)
+}
+
+priv fn Reader.number(mut r: Reader, id: yaml.NodeId, key: str, line: u64, least: u64, most: u64) -> Option<u64> {
+    let .Some(v) = r.doc.get(id, key) else { return .None }
+    if r.doc.as_u64(v) is .Some(n) && n >= least && n <= most { return .Some(n) }
+    r.wrong(line, "$key must be a number from $least to $most")
+    .None
+}
+
+priv fn Reader.flag(mut r: Reader, id: yaml.NodeId, key: str, line: u64) -> bool {
+    let .Some(v) = r.doc.get(id, key) else { return false }
+    if r.doc.as_bool(v) is .Some(b) { return b }
+    r.wrong(line, "$key must be true or false")
+    false
+}
+
+/// A list of texts. `.None` if the key is not there.
+priv fn Reader.names(mut r: Reader, id: yaml.NodeId, key: str, line: u64) -> Option<Vec<str>> {
+    let .Some(v) = r.doc.get(id, key) else { return .None }
+    let out: Vec<str> = []
+    if r.doc.kind(v) != .Seq { r.wrong(line, "$key must be a list, such as [a, b]"); return .Some(out) }
+    for i in 0..r.doc.child_count(v) {
+        let .Some(c) = r.doc.at(v, i) else { continue }
+        let s = if r.doc.kind(c) == .Scalar { r.doc.as_str(c) ?? "" } else { "" }
+        if s.trim().is_empty() { r.wrong(line, "$key has an entry that is not a text") } else { out.push(s) }
+    }
+    .Some(out)
+}
+
+priv fn Reader.pairs(mut r: Reader, id: yaml.NodeId, key: str, line: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(v) = r.doc.get(id, key) else { return out }
+    if r.doc.kind(v) != .Map { r.wrong(line, "$key must have names and values"); return out }
+    for name in r.keys(v) {
+        let value = r.doc.get(v, name)
+        if !is_variable(name) { r.wrong(line, "\"$name\" in $key is not a name for a variable"); continue }
+        if value is .Some(x) && r.doc.kind(x) == .Scalar { out.push((name.clone(), r.doc.as_str(x) ?? "")) } else { r.wrong(line, "$name in $key must be a text") }
+    }
+    out
+}
+
+/// Letters, digits and `_`, and no digit first.
+pub fn is_variable(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !(letter || (i > 0 && b >= 48 && b <= 57)) { return false }
+    }
+    true
+}
+
+/// Lower case letters, digits, `-` and `_`: the key is also the name of a file.
+priv fn is_key(s: str) -> bool {
+    if s.is_empty() || s.len() > 60 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if !(plain || (i > 0 && (b == 45 || b == 95))) { return false }
+    }
+    true
+}
+
+priv fn Reader.isolation(mut r: Reader, id: yaml.NodeId, line: u64) -> Isolation {
+    let .Some(s) = r.text(id, "isolation", line) else { return .Container }
+    match s {
+        "container" => .Container,
+        "gvisor" => .Gvisor,
+        _ => { r.wrong(line, "isolation must be container or gvisor"); .Container }
+    }
+}
+
+/// `512m` or `4g` in MiB.
+priv fn mebibytes(s: str) -> Option<u64> {
+    if s.len() < 2 { return .None }
+    let unit: u64 = match s[s.len() - 1..] { "m" => 1, "g" => 1024, _ => return .None }
+    let n = std.num.parse_u64(s[0..s.len() - 1]) catch { _ => return .None }
+    if n == 0 || n > 1_048_576 { return .None }
+    .Some(n * unit)
+}
+
+priv fn Reader.step(mut r: Reader, s: yaml.NodeId, i: u64, image: Option<str>, env: Vec<(str, str)>, isolation: Isolation) -> Step {
+    let line = r.lines.step(i)
+    r.known_keys(s, STEP_KEYS, line, .Some(i))
+    let key = r.text(s, "key", r.lines.step_key(i, "key")) ?? ""
+    if r.doc.get(s, "key").is_none() { r.wrong(line, "the step has no key") } else if !key.is_empty() && !is_key(key) {
+        r.wrong(r.lines.step_key(i, "key"), "\"$key\" is not a key: use up to 60 lower case letters, digits, - and _")
+    }
+    let run_line = r.lines.step_key(i, "run")
+    let run = r.commands(s, run_line, key)
+    let on_host = match r.text(s, "sandbox", r.lines.step_key(i, "sandbox")) {
+        .None => false
+        .Some("host") => true
+        .Some(_) => { r.wrong(r.lines.step_key(i, "sandbox"), "sandbox can only be host. Without it, the step runs in a container"); false }
+    }
+    let own_image = r.text(s, "image", r.lines.step_key(i, "image"))
+    let step_image: Option<str> = match (own_image, image) { (.Some(a), _) => .Some(a.clone()), (.None, .Some(b)) => .Some(b.clone()), _ => .None }
+    if step_image.is_none() && !on_host { r.wrong(line, "step \"$key\" has no image. Write image in the step or at the top of the file") }
+    let all_env = env.clone()
+    for p in r.pairs(s, "env", r.lines.step_key(i, "env")) {
+        all_env.retain { q => q.0 != p.0 }
+        all_env.push((p.0.clone(), p.1.clone()))
+    }
+    let memory: u64 = 2048
+    if r.text(s, "memory", r.lines.step_key(i, "memory")) is .Some(m) {
+        if mebibytes(m) is .Some(n) { memory = n } else { r.wrong(r.lines.step_key(i, "memory"), "memory must be such as 512m or 4g") }
+    }
+    let network = match r.text(s, "network", r.lines.step_key(i, "network")) {
+        .None | .Some("full") => true
+        .Some("none") => false
+        .Some(_) => { r.wrong(r.lines.step_key(i, "network"), "network must be none or full"); true }
+    }
+    let approval = match r.text(s, "approval", r.lines.step_key(i, "approval")) {
+        .None => false
+        .Some("required") => true
+        .Some(_) => { r.wrong(r.lines.step_key(i, "approval"), "approval can only be required"); false }
+    }
+    let own = r.isolation(s, r.lines.step_key(i, "isolation"))
+    if on_host && r.doc.get(s, "isolation").is_some() { r.wrong(r.lines.step_key(i, "isolation"), "a step with sandbox: host has no isolation") }
+    Step {
+        label: r.text(s, "label", r.lines.step_key(i, "label")) ?? key.clone()
+        key
+        run
+        image: step_image
+        depends_on: []
+        env: all_env
+        soft_fail: r.flag(s, "soft_fail", r.lines.step_key(i, "soft_fail"))
+        branches: r.names(s, "branches", r.lines.step_key(i, "branches")) ?? []
+        environment: r.text(s, "environment", r.lines.step_key(i, "environment"))
+        secrets: r.names(s, "secrets", r.lines.step_key(i, "secrets")) ?? []
+        needs_approval: approval
+        queue: r.text(s, "queue", r.lines.step_key(i, "queue"))
+        system: r.text(s, "system", r.lines.step_key(i, "system"))
+        timeout_minutes: r.number(s, "timeout", r.lines.step_key(i, "timeout"), 1, 1440) ?? 60
+        memory_mib: memory
+        cpus: r.number(s, "cpus", r.lines.step_key(i, "cpus"), 1, 256) ?? 2
+        network
+        on_host
+        min_isolation: if on_host { .None } else if own.rank() > isolation.rank() { own } else { isolation }
+        outputs: r.outputs(s, r.lines.step_key(i, "outputs"))
+        cache: r.caches(s, r.lines.step_key(i, "cache"))
+        line
+        run_line
+    }
+}
+
+/// `run` is a text or a list of texts.
+priv fn Reader.commands(mut r: Reader, s: yaml.NodeId, line: u64, key: str) -> Vec<str> {
+    let .Some(v) = r.doc.get(s, "run") else { r.wrong(line, "step \"$key\" has no run"); return [] }
+    if r.doc.kind(v) == .Seq {
+        let all = r.names(s, "run", line) ?? []
+        if all.is_empty() { r.wrong(line, "step \"$key\" has no commands in run") }
+        return all
+    }
+    match r.text(s, "run", line) { .Some(t) => [t], .None => [] }
+}
+
+/// The folders that the usual tools keep, so that nobody has to look them up. `.None` if `name` is not one of them.
+pub fn cache_preset(name: str) -> Option<Vec<str>> {
+    let out: Vec<str> = match name {
+        "blood" => ["/root/.cache/blood", "/work/.blood"],
+        "npm" => ["/root/.npm"],
+        "pnpm" => ["/root/.local/share/pnpm/store"],
+        "cargo" => ["/usr/local/cargo/registry", "/usr/local/cargo/git", "/work/target"],
+        "go" => ["/go/pkg/mod", "/root/.cache/go-build"],
+        "pip" => ["/root/.cache/pip"],
+        "uv" => ["/root/.cache/uv"],
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// `cache` has names of tools and paths: `~/x` is in the home folder, and `x` in the folder with the code.
+priv fn Reader.caches(mut r: Reader, s: yaml.NodeId, line: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in r.names(s, "cache", line) ?? [] {
+        if cache_preset(entry) is .Some(paths) {
+            for p in paths { if !out.contains(p) { out.push(p.clone()) } }
+            continue
+        }
+        if !is_plain_path(entry) { r.wrong(line, "\"$entry\" in cache is not a path, nor one of blood, npm, pnpm, cargo, go, pip, uv"); continue }
+        let full = if entry.starts_with("~/") { "/root/${entry[2..]}" } else if entry.starts_with("/") { entry.clone() } else { "/work/${inside(entry)}" }
+        if full == "/" || full == "/work" || full == "/work/" || full == "/root/" || full.starts_with("/buildyard") { r.wrong(line, "$entry cannot be a cache"); continue }
+        if !out.contains(full) { out.push(full) }
+    }
+    out
+}
+
+/// Without a leading `./`.
+priv fn inside(path: str) -> str { if path.starts_with("./") { path[2..].clone() } else { path.clone() } }
+
+/// No `..`, and nothing that Docker reads as a separator.
+priv fn is_plain_path(path: str) -> bool {
+    if path.is_empty() || path.contains(":") || path.contains(",") || path.contains("\n") { return false }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
+}
+
+/// `outputs` are paths in the folder with the code.
+priv fn Reader.outputs(mut r: Reader, s: yaml.NodeId, line: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in r.names(s, "outputs", line) ?? [] {
+        if !is_plain_path(entry) || entry.starts_with("/") || entry.starts_with("~") || inside(entry).is_empty() || entry == "." { r.wrong(line, "\"$entry\" in outputs must be a path inside the folder with the code"); continue }
+        out.push(inside(entry))
+    }
+    out
+}
+
+/// Turns the names in `depends_on` into positions, and checks them.
+priv fn Reader.order(mut r: Reader, mut steps: Vec<Step>, names: Vec<Option<Vec<str>>>, concurrency: u64) {
+    let keys = [s.key.clone() for s in steps]
+    for i in 0..steps.len() {
+        let key = keys[i].clone()
+        for j in 0..i { if keys[j] == key && !key.is_empty() { r.wrong(steps[i].line, "two steps have the key \"$key\""); break } }
+        let line = r.lines.step_key(i, "depends_on")
+        match names[i] {
+            .None => if concurrency > 1 {
+                let example = if i > 0 { "[${keys[i - 1]}]" } else { "[]" }
+                let start = if i > 0 { ", or depends_on: [] to start at once" } else { " to start at once" }
+                r.wrong(line, "step \"$key\" has no depends_on. concurrency is $concurrency, so every step must say what it waits for. Write depends_on: $example$start")
+            } else if i > 0 { steps[i].depends_on = [i - 1] }
+            .Some(list) => {
+                if concurrency == 1 {
+                    r.wrong(line, "step \"$key\" has depends_on, but concurrency is off, so steps run in file order. Set concurrency: 2 or more, or remove depends_on")
+                    continue
+                }
+                for name in list {
+                    if name == key { r.wrong(line, "step \"$key\" depends on itself"); continue }
+                    let at: Option<u64> = .None
+                    for j in 0..keys.len() { if keys[j] == name { at = .Some(j) } }
+                    match at {
+                        .Some(j) => if !steps[i].depends_on.contains(j) { steps[i].depends_on.push(j) }
+                        .None => r.wrong(line, "step \"$key\" depends on \"$name\", which does not exist. Steps: ${std.text.join(keys, ", ")}")
+                    }
+                }
+            }
+        }
+    }
+    if cycle(steps) is .Some(path) {
+        let words = [keys[i].clone() for i in path]
+        r.wrong(r.lines.step_key(path[0], "depends_on"), "these steps wait for each other: ${std.text.join(words, " -> ")}")
+    }
+}
+
+/// A way from a step back to itself, along `depends_on`.
+priv fn cycle(steps: Vec<Step>) -> Option<Vec<u64>> {
+    // 0: not seen, 1: on the way, 2: done
+    let marks: Vec<u64> = Vec.filled<u64>(steps.len(), 0)
+    for i in 0..steps.len() {
+        let path: Vec<u64> = []
+        if walk(steps, i, mut marks, mut path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The depth is at most the number of steps, which is limited.
+priv fn walk(steps: Vec<Step>, i: u64, mut marks: Vec<u64>, mut path: Vec<u64>) -> bool {
+    if marks[i] == 2 { return false }
+    path.push(i)
+    if marks[i] == 1 {
+        let first: u64 = 0
+        while path[first] != i { first += 1 }
+        path = path.slice(first, path.len())
+        return true
+    }
+    marks[i] = 1
+    for d in steps[i].depends_on { if walk(steps, d, mut marks, mut path) { return true } }
+    marks[i] = 2
+    let _ = path.pop() ?? 0
+    false
+}

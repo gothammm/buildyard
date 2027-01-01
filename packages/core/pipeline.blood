@@ -1,0 +1,54 @@
+namespace yard.core
+
+/// How strongly a step is kept apart from the machine, weakest first.
+@derive(Copy, Eq, Show)
+pub enum Isolation { None, Container, Gvisor }
+
+pub fn Isolation.rank(i: Isolation) -> u64 { match i { .None => 0, .Container => 1, .Gvisor => 2 } }
+
+pub fn Isolation.name(i: Isolation) -> str { match i { .None => "none", .Container => "container", .Gvisor => "gvisor" } }
+
+pub struct Step {
+    pub key: str
+    pub label: str
+    /// Run one after the other in one shell.
+    pub run: Vec<str>
+    pub image: Option<str>
+    /// Positions in `Pipeline.steps`. With `concurrency: 1`, the step before.
+    pub depends_on: Vec<u64>
+    pub env: Vec<(str, str)>
+    pub soft_fail: bool
+    pub branches: Vec<str>
+    pub environment: Option<str>
+    pub secrets: Vec<str>
+    pub needs_approval: bool
+    pub queue: Option<str>
+    pub system: Option<str>
+    pub timeout_minutes: u64
+    pub memory_mib: u64
+    pub cpus: u64
+    pub network: bool
+    pub on_host: bool
+    pub min_isolation: Isolation
+    /// Paths in `/work` that the steps waiting for this one get.
+    pub outputs: Vec<str>
+    /// Folders in the sandbox that stay from run to run, as full paths.
+    pub cache: Vec<str>
+    /// Lines in the pipeline file, from 1; 0 if not known.
+    pub line: u64
+    pub run_line: u64
+}
+
+pub struct Pipeline { pub concurrency: u64, pub steps: Vec<Step> }
+
+/// One mistake in the pipeline file. `line` counts from 1; 0 if not known.
+@derive(Eq, Show)
+pub struct Mistake { pub line: u64, pub text: str }
+
+/// The file cannot be used. Never empty, in the order of the file.
+@derive(Show)
+pub struct Invalid { pub mistakes: Vec<Mistake> }
+
+pub const MAX_FILE_BYTES: u64 = 65_536
+pub const MAX_STEPS: u64 = 100
+pub const MAX_CONCURRENCY: u64 = 20

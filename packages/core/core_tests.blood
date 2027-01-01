@@ -1,0 +1,141 @@
+namespace yard.core
+
+priv fn mistakes(text: str) -> Vec<str> {
+    match try parse(text) { .Ok(_) => [], .Err(e) => ["${m.line}: ${m.text}" for m in e.mistakes] }
+}
+
+const TWO: str = "image: a\nconcurrency: 4\nsteps:\n  - key: build\n    run: make\n    depends_on: []\n  - key: deploy\n"
+
+test "without concurrency, steps wait for the one before" {
+    let p = parse("image: alpine:3.22\nsteps:\n  - key: a\n    run: echo a\n  - key: b\n    run: [echo b, echo c]\n    image: debian\n")?
+    assert p.concurrency == 1
+    assert p.steps[0].depends_on.is_empty()
+    assert p.steps[1].depends_on == [0]
+    assert p.steps[1].run == ["echo b", "echo c"]
+    assert p.steps[0].image == .Some("alpine:3.22")
+    assert p.steps[1].image == .Some("debian")
+    assert p.steps[1].line == 5
+    assert p.steps[1].run_line == 6
+    assert p.steps[0].memory_mib == 2048
+}
+
+test "with concurrency, every step must say what it waits for" {
+    assert mistakes("$TWO    run: x\n") == ["7: step \"deploy\" has no depends_on. concurrency is 4, so every step must say what it waits for. Write depends_on: [build], or depends_on: [] to start at once"]
+    assert mistakes("$TWO    run: x\n    depends_on: [biuld]\n") == ["9: step \"deploy\" depends on \"biuld\", which does not exist. Steps: build, deploy"]
+    assert mistakes("$TWO    run: x\n    depends_on: [deploy]\n") == ["9: step \"deploy\" depends on itself"]
+    let p = parse("$TWO    run: x\n    depends_on: [build, build]\n")?
+    assert p.steps[1].depends_on == [0]
+}
+
+test "depends_on without concurrency is a mistake" {
+    assert mistakes("image: a\nsteps:\n  - key: a\n    run: x\n  - key: b\n    run: x\n    depends_on: [a]\n") == ["7: step \"b\" has depends_on, but concurrency is off, so steps run in file order. Set concurrency: 2 or more, or remove depends_on"]
+}
+
+test "a circle is named" {
+    let found = mistakes("image: x\nconcurrency: 2\nsteps:\n  - key: a\n    run: x\n    depends_on: [c]\n  - key: b\n    run: x\n    depends_on: [a]\n  - key: c\n    run: x\n    depends_on: [b]\n")
+    assert found == ["6: these steps wait for each other: a -> c -> b -> a"]
+}
+
+test "all mistakes come at once, with their lines" {
+    let found = mistakes("concurrency: 99\nsteps:\n  - key: A b\n    run: x\n    needs: [q]\n    memory: lots\n    network: some\n  - label: two\n")
+    assert found.len() == 9
+    assert found[0] == "1: concurrency must be a number from 1 to 20"
+    assert found[1].starts_with("3: ")
+    assert found.contains("5: unknown key \"needs\". Write depends_on")
+    assert found.contains("6: memory must be such as 512m or 4g")
+    assert found.contains("7: network must be none or full")
+    assert found.contains("8: the step has no key")
+}
+
+test "text that looks like a step inside run is not one" {
+    let p = parse("image: a\nsteps:\n  - key: a\n    run: |\n      cat <<X\n      - key: b\n      run: no\n      X\n  # - key: no\n  - key: c\n    run: x\n")?
+    assert p.steps.len() == 2
+    assert p.steps[1].line == 10
+    assert p.steps[0].run_line == 4
+    assert p.steps[0].run == ["cat <<X\n- key: b\nrun: no\nX\n"]
+}
+
+test "odd files give a mistake and never a trap" {
+    for t in ["", "x", "- a", "steps:", "steps: 3", "steps: []", "steps: [1, [2]]", "steps: [{key: a, run: b}]", "a: &x 1\nsteps: *x", "steps:\n  - !!str a", "é: ü\nsteps:\n -\n", "steps:\n  - key: a\n    key: b", "\t", "{", "steps: {a: b}", "image: [a]\nsteps:\n  - {key: é, run: ü}"] { assert mistakes(t).len() > 0 }
+}
+
+test "any text at all gives an answer" (seed: u64, mut t: std.Tape) {
+    let pieces = ["steps:", "\n", "  ", "- ", "key: a", "run: ", "[", "]", "|", "depends_on: ", "é", "#", "\"", ":", "{", "}", "image: x", "concurrency: 2", "\t", "&a", "*a"]
+    let text = ""
+    for _ in 0..t.pick(40) { text.push(pieces[t.pick(pieces.len())]) }
+    let _ = mistakes(text)
+    assert seed == seed
+}
+
+priv fn diamond(soft: bool) -> Vec<Step> fails { Invalid } {
+    let p = parse("image: x\nconcurrency: 2\nsteps:\n  - {key: a, run: x, depends_on: []}\n  - {key: b, run: x, depends_on: [a], soft_fail: $soft}\n  - {key: c, run: x, depends_on: [a]}\n  - {key: d, run: x, depends_on: [b, c]}\n")?
+    p.steps.clone()
+}
+
+test "a step starts when all it waits for passed, and never more than the limit" {
+    let steps = diamond(false)?
+    let s: Vec<State> = Vec.filled<State>(4, .Waiting)
+    advance(steps, mut s, false)
+    assert claimable(s, 2) == [0]
+    s[0] = .Passed
+    advance(steps, mut s, false)
+    assert claimable(s, 2) == [1, 2]
+    assert claimable(s, 1) == [1]
+    s[1] = .Running
+    assert claimable(s, 2) == [2]
+    s[1] = .Passed
+    s[2] = .Passed
+    advance(steps, mut s, false)
+    assert s[3] == .Queued
+}
+
+test "a failure skips what waits for it, unless it is soft" {
+    let steps = diamond(false)?
+    let s: Vec<State> = [.Passed, .Failed { soft: false }, .Running, .Waiting]
+    advance(steps, mut s, false)
+    assert s[3] == .Skipped { why: .Dependency }
+    assert s[2] == .Running
+    assert !passed(s)
+    let soft: Vec<State> = [.Passed, .Failed { soft: true }, .Skipped { why: .Branch }, .Waiting]
+    advance(steps, mut soft, false)
+    assert soft[3] == .Queued
+}
+
+test "a step behind a deploy that was left out does not fail the build" {
+    assert passed([.Passed, .Skipped { why: .Environment }, .Skipped { why: .Dependency }])
+}
+
+test "cancel ends what has not started" {
+    let s: Vec<State> = [.Passed, .Running, .Queued, .Waiting]
+    advance(diamond(false)?, mut s, true)
+    assert s[1] == .Running
+    assert s[2] == .Skipped { why: .Canceled }
+    assert s[3] == .Skipped { why: .Canceled }
+}
+
+test "causes are told apart" {
+    let step = diamond(false)?[0].clone()
+    assert cause_of(1, false, step) == .Exit { status: 1 }
+    assert cause_of(127, false, step).words().code == "command_not_found"
+    assert cause_of(139, false, step).words().happened == "The command was ended by signal 11 (SEGV)."
+    assert cause_of(137, true, step).words().code == "oom"
+    assert cause_of(255, false, step) == .Exit { status: 255 }
+    assert error_line(["ok a", "  FAIL b", "error"]) == .Some(1)
+    assert error_line(["fine"]) == .None
+}
+
+test "branches" {
+    assert branch_matches("main", "main")
+    assert !branch_matches("main", "main2")
+    assert branch_matches("release/*", "release/1")
+    assert !branch_matches("release/*", "rel")
+}
+
+test "caches are presets or paths, and stay out of the way of the sandbox" {
+    let head = "image: x\nsteps:\n  - key: a\n    run: x\n"
+    let p = parse("$head    cache: [npm, ~/.x, node_modules, ./dist, /opt/y, npm]\n    outputs: [./dist, a/b]\n")?
+    assert p.steps[0].cache == ["/root/.npm", "/root/.x", "/work/node_modules", "/work/dist", "/opt/y"]
+    assert p.steps[0].outputs == ["dist", "a/b"]
+    for bad in ["../x", "a:b", "/", "/work", "/buildyard/x", "\"a,b\""] { assert mistakes("$head    cache: [$bad]\n").len() == 1 }
+    for bad in ["/etc", "../x", ".", "~/x"] { assert mistakes("$head    outputs: [$bad]\n").len() == 1 }
+}

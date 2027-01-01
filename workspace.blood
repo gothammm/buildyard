@@ -1,0 +1,5 @@
+/// Buildyard: a CI/CD tool that runs every step in a sandbox.
+Workspace {
+    members: ["packages/core", "packages/run", "app"]
+    toolchain: "0.0.28"
+}
