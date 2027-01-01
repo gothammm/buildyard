@@ -52,7 +52,7 @@ button:focus-visible, .button:focus-visible, .card:focus-visible { outline: none
 .row > .status { width: 128px; flex: none } .what { flex: 1; min-width: 0; display: grid } .what b { font: 20px/24px Head, sans-serif } .what b, .what small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .when { display: grid; justify-items: end }
 .empty { display: grid; justify-items: center; gap: 8px; padding: 48px 24px; text-align: center; color: var(--muted) } .empty b { font: 20px/24px Head, sans-serif; color: var(--ink) }
-.form { display: grid; gap: 16px; padding: 24px } form.form, .form label { max-width: 640px } form.box.form { max-width: none }
+.form { display: grid; gap: 16px; padding: 24px } form.form > *, .form label { max-width: 640px } form.box.form { max-width: none }
 label { display: grid; gap: 4px } label > span { font-weight: 600 }
 input { width: 100%; height: 36px; padding: 0 12px; border: 2px solid var(--edge); border-radius: 0; background: var(--bg); color: var(--ink); font: 16px/20px Body, sans-serif } input[readonly] { font: 16px/20px Mono, monospace }
 textarea, select { width: 100%; padding: 6px 12px; border: 2px solid var(--edge); border-radius: 0; background: var(--bg); color: var(--ink); font: 16px/20px Body, sans-serif } textarea { display: block; resize: vertical; font-family: Mono, monospace } select { height: 36px; padding: 0 8px }
