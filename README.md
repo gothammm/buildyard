@@ -1,6 +1,6 @@
 <h1 align="center">Buildyard</h1>
 
-<p align="center">Self-hosted CI/CD. Every step in a sandbox, every pipeline in view.</p>
+<p align="center">Open source CI/CD for agents and humans. Every step in a sandbox, every pipeline in view.</p>
 
 <p align="center"><img alt="Alpha version" src="docs/images/alpha.svg" width="140" height="28"></p>
 
