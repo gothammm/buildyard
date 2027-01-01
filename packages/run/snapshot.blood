@@ -27,21 +27,18 @@ pub fn source(folder: str) -> Source needs { std.sys.Process } fails { SourceErr
     }
 }
 
-/// Copies the code to `to`: the files that Git knows or would add, as they are now. With `clean`, the last commit.
+/// Packs the code into the tar file `to`: the files that Git knows or would add, as they are now. With `clean`, the last commit. Steps get it
+/// as it is, so that the files are read once and never written on this machine.
 pub fn snapshot(s: Source, to: str, clean: bool) needs { std.sys.Fs, std.sys.Process } fails { SourceError } {
-    let archive = "$to.tar"
-    std.sys.Fs.make_dir_all(to) catch { e => fail .Failed { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
-    if clean { let _ = output_of("git", ["archive", "--format=tar", "--output=$archive", "HEAD"], s.root)? } else {
-        let names = output_of("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], s.root)?
-        // Git also names files that were deleted and not committed yet.
-        let there: Vec<str> = []
-        for name in names.split("\0") { if !name.is_empty() && (try std.sys.Fs.lstat("${s.root}/$name")) is .Ok(_) { there.push(name.clone()) } }
-        std.sys.write_text("$to.list", std.text.join(there, "\0")) catch { e => fail .Failed { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
-        let _ = output_of("tar", ["-cf", archive.clone(), "--null", "-T", "$to.list"], s.root)?
-        std.sys.Fs.remove("$to.list") ?? ()
-    }
-    let _ = output_of("tar", ["-xf", archive.clone(), "-C", to.clone()], "")?
-    std.sys.Fs.remove(archive) ?? ()
+    if clean { let _ = output_of("git", ["archive", "--format=tar", "--output=$to", "HEAD"], s.root)?; return }
+    let names = output_of("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], s.root)?
+    // Git also names files that were deleted and not committed yet.
+    let there: Vec<str> = []
+    for name in names.split("\0") { if !name.is_empty() && (try std.sys.Fs.lstat("${s.root}/$name")) is .Ok(_) { there.push(name.clone()) } }
+    std.sys.write_text("$to.list", std.text.join(there, "\0")) catch { e => fail .Failed { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" } }
+    defer { std.sys.Fs.remove("$to.list") ?? () }
+    // Git keeps no extended attributes, and to read them takes longer than the files. On a Mac each would also become a file `._NAME`.
+    let _ = output_of("env", ["COPYFILE_DISABLE=1", "tar", "--no-xattrs", "--no-acls", "-cf", to.clone(), "--null", "-T", "$to.list"], s.root)?
 }
 
 /// What Docker on this machine offers. `.None` if it does not answer.

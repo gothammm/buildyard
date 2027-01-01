@@ -2,8 +2,9 @@ namespace yard.run
 
 /// What a run needs to know besides the pipeline.
 pub struct Plan {
-    /// The snapshot of the code. Never changed.
+    /// The snapshot of the code: a folder, or a tar file if `packed`. Never changed.
     pub code: str
+    pub packed: bool = false
     /// The folder of this run: logs, scripts and outputs.
     pub folder: str
     /// Short name of the project, part of the names of volumes.
@@ -20,6 +21,8 @@ pub struct Plan {
     pub inputs: Vec<str> = []
     /// With the DNS servers from `block_lan`, steps cannot reach private addresses.
     pub blocked: Option<Vec<str>> = .None
+    /// Where the runs of this machine are noted while they go on. Without it, the folder from `home`.
+    pub home: Option<str> = .None
 }
 
 /// What happens in a run, for whoever shows it.
@@ -49,7 +52,7 @@ pub struct Report {
 
 /// One program of the way through a step.
 @derive(Eq)
-priv enum Task { Begin, HasImage, Pull, Create, CopyCode, CopyIn { folder: str }, CopyScript, Run, Inspect, FindCommand, CopyOut { path: str }, Remove }
+priv enum Task { Begin, Pull, Create, Unpack, CopyCode, CopyIn { folder: str }, Run, Inspect, FindCommand, CopyOut { path: str } }
 
 priv struct Job {
     step: u64
@@ -58,6 +61,9 @@ priv struct Job {
     tasks: Vec<Task>
     now: Task
     child: Option<std.sys.IoChild>
+    /// The container may exist, so it has to be removed.
+    made: bool = false
+    pulled: bool = false
     /// Asks Docker how much disk space the step uses.
     measure: Option<std.sys.IoChild> = .None
     measure_started: u64 = 0
@@ -75,6 +81,14 @@ priv struct Job {
     canceled: bool = false
 }
 
+/// A container that is being removed, while other steps go on.
+priv struct Removal { name: str, child: Option<std.sys.IoChild> }
+
+/// Copies the script and the code at the same time. The arguments are the container, the code and the script.
+const COPY_FOLDER: str = "docker cp --quiet \"$$3\" \"$$1:/buildyard/step.sh\" & docker cp --quiet \"$$2/.\" \"$$1:/work\" || { wait; exit 1; }; wait $$!"
+const COPY_TAR: str = "docker cp --quiet \"$$3\" \"$$1:/buildyard/step.sh\" & docker cp --quiet - \"$$1:/work\" < \"$$2\" || { wait; exit 1; }; wait $$!"
+/// How long the loop waits for the end of a program before it looks at signals, limits and new lines again.
+const LOOK: u64 = 20_000_000
 const SECOND: u64 = 1_000_000_000
 const LAST_LINES: u64 = 200
 const MAX_LINE: u64 = 65_536
@@ -90,6 +104,10 @@ pub fn run(p: yard.core.Pipeline, plan: Plan, mut states: Vec<yard.core.State>) 
     std.sys.Fs.make_dir_all("${plan.folder}/logs")?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
+    sweep(home_of(plan))
+    let alive = enter(plan)?
+    let run = alive.name.clone()
+    let removals: Vec<Removal> = []
     let jobs: Vec<Job> = []
     let cancel = false
     loop {
@@ -119,20 +137,63 @@ pub fn run(p: yard.core.Pipeline, plan: Plan, mut states: Vec<yard.core.State>) 
         }
         let n: u64 = 0
         while n < jobs.len() {
-            let goes_on = try turn(p, plan, mut jobs[n])
+            let goes_on = try turn(p, plan, run, mut jobs[n])
             if goes_on is .Ok(true) { n += 1; continue }
             let .Ok(j) = (try jobs.remove(n)) else { break }
             if goes_on is .Err(e) && j.cause.is_none() { j.cause = .Some(.RunnerError { said: "${e.path}: ${std.sys.IoKind.message(e.kind)}" }) }
             let i = j.step
             states[i] = if j.canceled { .Skipped { why: .Canceled } } else if j.cause.is_some() { .Failed { soft: p.steps[i].soft_fail } } else { .Passed }
+            if j.made { removals.push(Removal { name: j.name.clone(), child: remove(j.name) }) }
             reports[i] = finish(move j, p.steps[i], states[i], secrets_of(plan, p.steps[i]), log_path(plan, p.steps[i]))
             View.show(.Finished { step: i, report: reports[i].clone() })
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        wait_for_one(mut jobs)
     }
     std.Vec.drain_with(move jobs) { move j => end(move j) }
+    leave(move alive, all_removed(move removals))
     for i in 0..states.len() { reports[i].state = states[i] }
     reports
+}
+
+/// Waits for the end of one program, and not longer than `LOOK`. One that prepares or ends a step is over sooner than the step itself.
+priv fn wait_for_one(mut jobs: Vec<Job>) needs { std.sys.Process, std.sys.Clock } {
+    if jobs.is_empty() { return }
+    let at: u64 = 0
+    for i in 0..jobs.len() { if jobs[i].now != .Run { at = i; break } }
+    if std.mem.take(mut jobs[at].child) is .Some(c) {
+        let running = move c
+        let _ = running.wait_within(LOOK) ?? .None
+        hold(mut jobs[at].child, move running)
+    } else { std.sys.Clock.sleep(std.time.Duration { ns: LOOK.to_i64() }) }
+}
+
+/// Starts to remove a container with its anonymous volumes. Volumes of caches stay.
+priv fn remove(name: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    for a in ["rm", "--force", "--volumes", name.clone()] { std.sys.arg(mut cmd, a) }
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) { .Ok(c) => .Some(move c), .Err(_) => .None }
+}
+
+/// Waits until the containers are gone. One that could not be removed gets a second try.
+priv fn all_removed(move removals: Vec<Removal>) -> bool needs { std.sys.Process } {
+    let all = true
+    for r in move removals {
+        let Removal { name, child } = move r
+        if !removed(move child) && !removed(remove(name)) { all = false }
+    }
+    all
+}
+
+priv fn removed(move child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    match move child {
+        .Some(c) => {
+            let running = move c
+            let exit = running.wait_within(60 * SECOND) ?? .None
+            std.sys.IoChild.abort(move running)
+            exit is .Some(.Code { code }) && code == 0
+        }
+        .None => false
+    }
 }
 
 priv fn log_path(plan: Plan, step: yard.core.Step) -> str { "${plan.folder}/logs/${step.key}.log" }
@@ -158,15 +219,13 @@ priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64, states: Vec<yard.core.S
     let tasks: Vec<Task> = []
     if step.on_host {
         if !plan.allow_host { return .Err(.SandboxDenied { said: "The step runs on this machine without a sandbox." }) }
-        tasks.push(.CopyCode)
+        tasks.push(if plan.packed { .Unpack } else { .CopyCode })
     } else {
         let .Some(runtime) = plan.runtime else { return .Err(.SandboxStart { said: "Docker is not running." }) }
         let has: yard.core.Isolation = if runtime == .DockerGvisor { .Gvisor } else { .Container }
         if step.min_isolation.rank() > has.rank() { return .Err(.SandboxDenied { said: "The step needs ${step.min_isolation.name()}, and this machine only has ${has.name()}." }) }
-        tasks.push(.HasImage)
         tasks.push(.Create)
         tasks.push(.CopyCode)
-        tasks.push(.CopyScript)
     }
     for f in plan.inputs { tasks.push(.CopyIn { folder: f.clone() }) }
     // After a soft failure, or on another branch, there are none.
@@ -186,30 +245,29 @@ priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64, states: Vec<yard.core.S
 }
 
 /// Starts the next program. `false` if there is none left.
-priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+priv fn next(plan: Plan, run: str, step: yard.core.Step, mut j: Job) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if j.tasks.is_empty() { return false }
     j.now = j.tasks.remove(0) ?? .Run
     let image = step.image.clone() ?? ""
     let program = "docker"
     let args: Vec<str> = match j.now {
         .Begin => []
-        .HasImage => ["image", "inspect", "--format", "{{.Id}}", image]
         .Pull => ["pull", "--quiet", image]
-        .Create => create_args(step, j.name, plan.project, plan.runtime ?? .Docker, mounts_of(plan, step), plan.blocked.is_some())
-        .CopyCode => if step.on_host { program = "cp"; ["-R", plan.code.clone(), "${j.folder}/work"] } else { ["cp", "--quiet", "${plan.code}/.", "${j.name}:/work"] }
-        .CopyScript => ["cp", "--quiet", "${j.folder}/step.sh", "${j.name}:/buildyard/step.sh"]
+        .Create => create_args(step, j.name, plan.project, run, plan.runtime ?? .Docker, mounts_of(plan, step), plan.blocked.is_some())
+        .CopyCode => if step.on_host { program = "cp"; ["-R", plan.code.clone(), "${j.folder}/work"] } else { program = "/bin/sh"; ["-c", if plan.packed { COPY_TAR } else { COPY_FOLDER }, "sh", j.name.clone(), plan.code.clone(), "${j.folder}/step.sh"] }
+        .Unpack => { std.sys.Fs.make_dir_all("${j.folder}/work")?; program = "tar"; ["-xf", plan.code.clone(), "-C", "${j.folder}/work"] }
         .CopyIn { folder } => if step.on_host { program = "cp"; ["-R", "$folder/.", "${j.folder}/work"] } else { ["cp", "--quiet", "$folder/.", "${j.name}:/work"] }
         .Run => if step.on_host { program = "/bin/sh"; ["${j.folder}/step.sh"] } else { ["start", "--attach", j.name.clone()] }
         .Inspect => ["inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Error}}", j.name.clone()]
         .FindCommand => ["cp", "--quiet", "${j.name}:/buildyard/at", "${j.folder}/at"]
         .CopyOut { path } => {
             let to = "${j.folder}/outputs/$path"
-            if has_link("${j.folder}/outputs", path)? { j.give_up(.SandboxDenied { said: "$path in outputs leads through a symbolic link." }); return next(plan, step, mut j)? }
+            if has_link("${j.folder}/outputs", path)? { j.give_up(.SandboxDenied { said: "$path in outputs leads through a symbolic link." }); return next(plan, run, step, mut j)? }
             std.sys.Fs.make_dir_all(std.path.parent(to) ?? "${j.folder}/outputs")?
             if step.on_host { program = "cp"; ["-R", "${j.folder}/work/$path", to] } else { ["cp", "--quiet", "${j.name}:/work/$path", to] }
         }
-        .Remove => ["rm", "--force", "--volumes", j.name.clone()]
     }
+    if j.now == .Create { j.made = true }
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
     if j.now == .Run && step.on_host {
@@ -253,7 +311,7 @@ priv fn mounts_of(plan: Plan, step: yard.core.Step) -> Vec<Mount> {
 }
 
 /// Looks after one step: shows its new lines, keeps its limits and goes on to the next program. `false` when it is over.
-priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, View } fails { std.sys.IoError } {
+priv fn turn(p: yard.core.Pipeline, plan: Plan, run: str, mut j: Job) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, View } fails { std.sys.IoError } {
     let step = p.steps[j.step].clone()
     let secrets = secrets_of(plan, step)
     let exit: Option<std.sys.Exit> = .Some(.Unknown)
@@ -276,15 +334,19 @@ priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.
     let said = first_line(std.sys.Fs.read("${j.folder}/said") ?? [])
     match j.now {
         .Begin => {}
-        .HasImage => if !ok { j.tasks.insert(0, .Pull) ?? () }
         .Pull => if !ok { j.give_up(.ImagePull { image: step.image.clone() ?? "", said: said.clone() }) }
-        .Create | .CopyCode | .CopyScript | .CopyIn { .. } => if !ok { j.give_up(.SandboxStart { said: said.clone() }) }
+        .Create if !ok && !j.pulled && j.stopped.is_none() && said.contains("No such image") => {
+            j.pulled = true
+            j.tasks.insert(0, .Create) ?? ()
+            j.tasks.insert(0, .Pull) ?? ()
+        }
+        .Create | .Unpack | .CopyCode | .CopyIn { .. } => if !ok { j.give_up(.SandboxStart { said: said.clone() }) }
         .Run => {
             j.run_ended = std.sys.Clock.now()
             if step.on_host {
                 let code: u64 = match status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 255 }
                 j.ended(step, code, false)
-            } else { j.tasks = [.Inspect] }
+            } else if ok { j.ended(step, 0, false) } else { j.tasks = [.Inspect] }
         }
         .Inspect => {
             let words = said.split(" ")
@@ -294,9 +356,9 @@ priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.
             else { j.ended(step, code, words.len() > 1 && words[1] == "true") }
         }
         .CopyOut { path } => if !ok && j.cause.is_none() { j.give_up(.OutputMissing { path: path.clone() }) }
-        .FindCommand | .Remove => {}
+        .FindCommand => {}
     }
-    next(plan, step, mut j)?
+    next(plan, run, step, mut j)?
 }
 
 /// Stops the step when it uses too much disk space. Docker adds up files for that, so a slow answer makes the next question later.
@@ -320,14 +382,13 @@ priv fn measure(mut j: Job, step: yard.core.Step) needs { std.sys.Process, std.s
     hold(mut j.measure, std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: file, append: true }, stderr: .Null, own_group: true, reset_sigpipe: true })?)
 }
 
-/// Ends the way through the step early. What was made is still removed.
+/// Ends the way through the step early.
 priv fn Job.give_up(mut j: Job, cause: yard.core.Cause) {
     if j.cause.is_none() && !j.canceled { j.cause = .Some(cause.clone()) }
-    j.tasks = if j.now == .Begin || j.now == .HasImage || j.now == .Pull { [] } else { [.Remove] }
+    j.tasks = []
 }
 
 priv fn Job.ended(mut j: Job, step: yard.core.Step, status: u64, out_of_memory: bool) {
-    let clean: Vec<Task> = if step.on_host { [] } else { [.Remove] }
     if status == 0 && j.cause.is_none() && !j.canceled {
         j.tasks = []
         for path in step.outputs { j.tasks.push(.CopyOut { path: path.clone() }) }
@@ -335,7 +396,6 @@ priv fn Job.ended(mut j: Job, step: yard.core.Step, status: u64, out_of_memory: 
         if j.cause.is_none() && !j.canceled { j.cause = .Some(yard.core.cause_of(status, out_of_memory, step)) }
         j.tasks = if step.on_host { [] } else { [.FindCommand] }
     }
-    for c in clean { j.tasks.push(c.clone()) }
 }
 
 /// Asks the step to end: TERM, and KILL after 10 seconds.
@@ -343,8 +403,9 @@ priv fn stop(mut j: Job, step: yard.core.Step) needs { std.sys.Process, std.sys.
     if j.stopped.is_some() { kill(j, step); return }
     j.stopped = .Some(std.sys.Clock.now())
     if j.now != .Run {
-        // Nothing of the step runs yet: leave out the rest.
-        j.tasks = if step.on_host || j.now == .Begin || j.now == .HasImage || j.now == .Pull { [] } else { [.Remove] }
+        // Nothing of the step runs: leave out the rest. Only `docker create` must end, or the container could come after its removal.
+        j.tasks = []
+        if j.now != .Create && std.mem.take(mut j.child) is .Some(c) { std.sys.IoChild.abort(move c) }
         return
     }
     if step.on_host { signal_group(j, "TERM") } else { start_and_forget(["stop", "--time", "10", j.name.clone()]) }
@@ -430,10 +491,7 @@ priv fn finish(move j: Job, step: yard.core.Step, state: yard.core.State, secret
             if yard.core.error_line(j.last) is .Some(k) { r.error_line = .Some((j.lines - j.last.len() + k + 1, j.last[k].clone())) }
         }
     }
-    std.sys.Fs.remove("${j.folder}/step.sh") ?? ()
-    std.sys.Fs.remove("${j.folder}/said") ?? ()
-    std.sys.Fs.remove("${j.folder}/size") ?? ()
-    std.sys.Fs.remove_tree("${j.folder}/work") ?? ()
+    tidy(j.folder)
     end(move j)
     r
 }

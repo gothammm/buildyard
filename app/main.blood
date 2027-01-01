@@ -69,9 +69,8 @@ priv fn counted(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n $
 
 /// Where logs and snapshots are, outside of the project.
 priv fn state_folder() -> str needs { std.sys.Env } fails { Stop } {
-    if std.sys.Env.var_non_empty("BUILDYARD_HOME") is .Some(h) { return h.clone() }
-    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail Stop { code: 1, text: "set HOME or BUILDYARD_HOME" } }
-    "$home/.cache/buildyard"
+    let .Some(h) = yard.run.home() else { fail Stop { code: 1, text: "set HOME or BUILDYARD_HOME" } }
+    h.clone()
 }
 
 priv fn clear_cache() -> u8 needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
@@ -128,17 +127,18 @@ priv fn run(o: RunOptions) -> u8 needs { std.sys.Host } fails { Stop } {
     let id = std.text.show(std.sys.Clock.wall().ns / 1_000_000)
     let folder = "$runs/$id"
     keep_newest(runs, 9)
-    let code = "$folder/code"
+    std.sys.Fs.make_dir_all(folder) catch { e => fail io(e) }
+    let code = "$folder/code.tar"
     yard.run.snapshot(s, code, o.clean) catch {
         yard.run.SourceError.Failed { said } => fail Stop { code: 1, text: said.clone() }
         yard.run.SourceError.NotGit { .. } => fail Stop { code: 1, text: "this folder is not in a Git repository" }
     }
-    defer { std.sys.Fs.remove_tree(code) ?? () }
+    defer { std.sys.Fs.remove(code) ?? () }
     let found = yard.run.docker()
     let blocked: Option<Vec<str>> = .None
     if o.block_lan && found.is_some() { blocked = .Some(yard.run.block_lan() catch { e => fail Stop { code: 1, text: "could not block private addresses: ${e.said()}" } }) }
     let plan = yard.run.Plan {
-        code: code.clone(), folder: folder.clone(), project, id
+        code: code.clone(), packed: true, folder: folder.clone(), project, id
         runtime: match found { .Some(f) => .Some(f.0), .None => .None }
         allow_host: o.allow_host, cached: !o.no_cache, environments: move environments, blocked
     }
@@ -173,9 +173,12 @@ priv fn first_state(step: yard.core.Step, on: bool, branch: str, o: RunOptions) 
     .Waiting
 }
 
-/// Deletes the folders of old runs, whose names are times.
+/// Deletes the folders of old runs, whose names are times, and the code that a killed run left in the others. No other run of the project goes on.
 priv fn keep_newest(runs: str, n: u64) needs { std.sys.Fs } {
     let names = [e.name.clone() for e in std.sys.Fs.list(runs) ?? [] if e.kind == .Dir]
     names.sort()
-    for i in 0..names.len() { if i + n < names.len() { std.sys.Fs.remove_tree("$runs/${names[i]}") ?? () } }
+    for i in 0..names.len() {
+        let folder = "$runs/${names[i]}"
+        if i + n < names.len() { std.sys.Fs.remove_tree(folder) ?? () } else { for f in ["code.tar", "code.tar.list"] { std.sys.Fs.remove("$folder/$f") ?? () } }
+    }
 }

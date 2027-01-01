@@ -1,0 +1,113 @@
+/// What a run leaves behind when it is killed, and how the next start of any run on this machine removes it. Each run holds the lock of a
+/// file in `alive` while it goes on. The system drops the lock when the program ends, however that happens.
+namespace yard.run
+
+/// Where logs, snapshots and the files of `alive` are. Everything in it belongs to this user.
+pub fn home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BUILDYARD_HOME") is .Some(h) { return .Some(h.clone()) }
+    match std.sys.Env.var_non_empty("HOME") { .Some(h) => .Some("$h/.cache/buildyard"), .None => .None }
+}
+
+priv fn home_of(plan: Plan) -> str needs { std.sys.Env } { plan.home.clone() ?? home() ?? plan.folder }
+
+/// The label of the containers of one run.
+pub const RUN_LABEL: str = "buildyard.run"
+
+priv struct Alive { name: str, file: str, lock: std.os.Fd }
+
+/// Which Docker the `docker` command talks to. Another one does not know the containers.
+priv fn which_docker() -> str needs { std.sys.Env } { "${std.sys.Env.var_non_empty("DOCKER_HOST") ?? ""} ${std.sys.Env.var_non_empty("DOCKER_CONTEXT") ?? ""}" }
+
+/// Says that this run goes on. The name is unique, also among the programs that share one Docker.
+priv fn enter(plan: Plan) -> Alive needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = "${home_of(plan)}/alive"
+    std.sys.Fs.make_dir_all(folder)?
+    let name = "${plan.id}-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}"
+    let file = "$folder/$name"
+    let lock = std.sys.Fs.open(file, .ReadWriteCreate)?
+    // An empty file is a run that has made nothing yet, so the lock comes first.
+    match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) { .Ok(_) => {}, .Err(e) => { std.sys.Fs.close_quiet(move lock); fail e.clone() } }
+    match try std.sys.Fs.write_all(lock, "${which_docker()}\n${plan.folder}\n${plan.code}\n") { .Ok(_) => {}, .Err(e) => { std.sys.Fs.close_quiet(move lock); fail e.clone() } }
+    Alive { name, file, lock }
+}
+
+/// The end of a run. With `clean` false some of its containers are still there, and the next start tries again.
+priv fn leave(move a: Alive, clean: bool) needs { std.sys.Fs } {
+    let Alive { file, lock, .. } = move a
+    if clean { std.sys.Fs.remove(file) ?? () }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// A run that ended without `leave`.
+priv struct Dead {
+    file: str
+    lock: std.os.Fd
+    folder: str
+    code: str
+    /// The size of the file, to write behind it.
+    size: u64
+    /// Another start has already looked for it.
+    looked: bool
+}
+
+/// Removes the containers, volumes and files of runs that were killed. Runs that go on hold their lock, and nothing else has the label.
+/// Without a killed run it only reads one folder.
+pub fn sweep(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for e in std.sys.Fs.list("$home/alive") ?? [] {
+        if (dead_run("$home/alive/${e.name}", e.name) ?? .None) is .Some(d) {
+            match try remove_containers(e.name) {
+                .Ok(found) => forget(move d, found)
+                // Docker does not answer. A later start tries again.
+                .Err(_) => { let Dead { lock, .. } = move d; std.sys.Fs.close_quiet(move lock) }
+            }
+        }
+    }
+}
+
+/// `true` if there were any.
+priv fn remove_containers(name: str) -> bool needs { std.sys.Process } fails { SourceError } {
+    let said = output_of("docker", ["ps", "--all", "--quiet", "--filter", "label=$RUN_LABEL=$name"], "")?
+    let args: Vec<str> = ["rm", "--force", "--volumes"]
+    for id in said.lines() { if !id.trim().is_empty() { args.push(id.trim().clone()) } }
+    if args.len() == 3 { return false }
+    let _ = output_of("docker", args, "")?
+    true
+}
+
+/// The run of a file in `alive`, if it was killed and its containers can be in this Docker.
+priv fn dead_run(file: str, name: str) -> Option<Dead> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(file, .ReadWrite)?
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) {
+        let text = std.sys.Fs.read_text(file) ?? ""
+        let lines = text.lines()
+        if lines.len() > 2 && lines[0] == which_docker() { return .Some(Dead { file: file.clone(), lock, folder: lines[1].clone(), code: lines[2].clone(), size: text.len(), looked: lines.len() > 3 }) }
+        // The run was killed before it made anything, or it is about to take the lock.
+        if text.is_empty() && std.sys.Clock.wall().ns - started(name) > 60_000_000_000 { std.sys.Fs.remove(file) ?? () }
+    }
+    std.sys.Fs.close_quiet(move lock)
+    .None
+}
+
+/// When a run began: the last part of its name.
+priv fn started(name: str) -> i64 { let parts = name.split("-"); (std.num.parse_u64(parts[parts.len() - 1]) ?? 0).to_i64() }
+
+/// Removes the files of a killed run. A `docker create` of it can still have been on its way, so its file in `alive` goes only when a
+/// second look finds no container.
+priv fn forget(move d: Dead, found: bool) needs { std.sys.Fs } {
+    let Dead { file, lock, folder, code, size, looked } = move d
+    remove_files(folder, code)
+    if looked && !found { std.sys.Fs.remove(file) ?? () } else { let _ = std.sys.Fs.write_at(lock, size, "looked\n") ?? 0 }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// The code, and what steps had in their folders. Logs and outputs of steps that had ended stay.
+priv fn remove_files(folder: str, code: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(code) ?? ()
+    for e in std.sys.Fs.list(folder) ?? [] { if e.kind == .Dir { tidy("$folder/${e.name}") } }
+}
+
+/// Removes what only a running step needs. The script and the raw log can have secrets in them.
+priv fn tidy(folder: str) needs { std.sys.Fs } {
+    for name in ["step.sh", "raw.log", "said", "size", "at"] { std.sys.Fs.remove("$folder/$name") ?? () }
+    std.sys.Fs.remove_tree("$folder/work") ?? ()
+}

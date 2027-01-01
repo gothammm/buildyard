@@ -27,8 +27,8 @@ pub fn script(step: yard.core.Step, work: str, control: str, secrets: [(str, str
 }
 
 /// Files of the step are on volumes, because `docker cp` may not see what gVisor writes to the layer of the container.
-pub fn create_args(step: yard.core.Step, name: str, project: str, runtime: Runtime, mounts: [Mount], blocked: bool) -> Vec<str> {
-    let a: Vec<str> = ["create", "--name", name.clone(), "--label", "buildyard.project=$project", "--user", "0:0", "--init", "--log-driver", "none", "--workdir", "/work", "--entrypoint", "/bin/sh"]
+pub fn create_args(step: yard.core.Step, name: str, project: str, run: str, runtime: Runtime, mounts: [Mount], blocked: bool) -> Vec<str> {
+    let a: Vec<str> = ["create", "--name", name.clone(), "--label", "buildyard.project=$project", "--label", "$RUN_LABEL=$run", "--pull=never", "--user", "0:0", "--init", "--log-driver", "none", "--workdir", "/work", "--entrypoint", "/bin/sh"]
     if runtime == .DockerGvisor { a.push("--runtime=runsc") }
     a.push("--memory=${step.memory_mib}m")
     a.push("--memory-swap=${step.memory_mib}m")
