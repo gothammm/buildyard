@@ -12,6 +12,9 @@ pub enum Command {
     AddUser { name: str, data: str, stdin: bool, role: str }
     Backup { file: str, data: str }
     Courier
+    Setup { o: SetupOptions }
+    Prepare { name: str, data: str }
+    Update { now: bool }
     Settings
     Restore { file: str, data: str, key: str }
 }
@@ -58,6 +61,8 @@ Usage:
   buildyard local           Run the server and two runners on this computer
   buildyard serve           Run the server
   buildyard runner          Run steps for a server, with its token in BUILDYARD_TOKEN
+  buildyard setup           Make this Linux machine a server with a runner, or only a runner
+  buildyard update          Get the newest version, and restart the services of setup
   buildyard user add NAME   Add a person, or give them another password
   buildyard backup FILE     Write the database and the logs to one file, also while the server runs
   buildyard restore FILE    Make the folder of a server from a backup
@@ -91,6 +96,16 @@ Options of runner:
   --allow-host              Allow steps with sandbox: host to run on this machine
   --block-lan               Steps cannot reach private addresses, such as your local network. Adds rules to the firewall
 
+Options of setup:
+  --domain DOMAIN           The domain of the server, such as ci.example.com, which points to this machine
+  --server URL              Instead of --domain: only a runner, for the server at this address. Its token is in BUILDYARD_TOKEN
+  --admin NAME              The name of the first person, admin if you leave it out
+  --no-proxy                Leave out Caddy. Another program passes the domain on to 127.0.0.1:8190
+  --yes                     Do not ask
+
+Options of update:
+  --now                     Also while steps run here, which fail then
+
 Options of user add:
   --data FOLDER             The folder of the database
   --stdin                   Read the password instead of making one
@@ -113,6 +128,10 @@ pub fn read(args: [str]) -> Command fails { Usage } {
         "--version" | "-V" | "version" => .Version
         "courier" => .Courier
         "settings" => if rest.len == 0 { .Settings } else { fail Usage { text: "settings only takes --env-file" } }
+        "setup" => .Setup { o: read_setup(rest)? }
+        // For setup itself.
+        "prepare" => if rest.len == 3 && rest[1] == "--data" { .Prepare { name: if rest[0] == "--token" { "" } else { rest[0].clone() }, data: rest[2].clone() } } else { fail Usage { text: "use buildyard setup" } }
+        "update" => if rest.len == 0 { .Update { now: false } } else if rest.len == 1 && rest[0] == "--now" { .Update { now: true } } else { fail Usage { text: "update only takes --now" } }
         "validate" => {
             let json = false
             for a in rest { if a == "--json" { json = true } else { fail Usage { text: "validate does not take $a" } } }
@@ -178,6 +197,30 @@ priv fn read_serve(args: [str], local: bool) -> ServeOptions fails { Usage } {
         i += 1
     }
     o
+}
+
+/// Values go into scripts and files of the system, so only plain ones are taken.
+priv fn read_setup(args: [str]) -> SetupOptions fails { Usage } {
+    let o = SetupOptions {}
+    let i: u64 = 0
+    while i < args.len {
+        match args[i] {
+            "--yes" => o.yes = true
+            "--no-proxy" => o.no_proxy = true
+            "--domain" => { o.domain = value_of(args, mut i)?.lower(); if !is_plain(o.domain) || !o.domain.contains(".") { fail Usage { text: "--domain must be like ci.example.com" } } }
+            "--server" => { o.server = value_of(args, mut i)?; if !yard.runner.is_safe(o.server) || o.server.ends_with("/") || !is_plain(o.server.replace("://", "").replace(":", "")) { fail Usage { text: "--server must be like https://ci.example.com" } } }
+            "--admin" => { o.admin = value_of(args, mut i)?; if !is_plain(o.admin) { fail Usage { text: "--admin can have letters, digits, dots and dashes" } } }
+            a => fail Usage { text: "setup has no option $a" }
+        }
+        i += 1
+    }
+    if (o.domain == "") == (o.server == "") { fail Usage { text: "setup needs --domain for a server, or --server for a runner only" } }
+    o
+}
+
+priv fn is_plain(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46) { return false } }
+    s != "" && !s.starts_with("-") && !s.starts_with(".") && !s.ends_with(".") && s.len() < 200
 }
 
 priv fn read_work(args: [str]) -> WorkOptions fails { Usage } {

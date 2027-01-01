@@ -1,0 +1,69 @@
+/// The command `update`: gets the newest release, and on a machine of `setup` also restarts the services. A version that does not work is
+/// replaced by the one of before, together with its database.
+namespace buildyard
+
+/// Parts of a version as numbers, such as 0.6.0.
+priv fn numbers(v: str) -> Vec<i64> { [std.num.parse_i64(p) ?? 0 for p in v.split(".")] }
+
+priv fn is_newer(a: str, than: str) -> bool {
+    let (x, y) = (numbers(a), numbers(than))
+    for i in 0..3u64 { let (p, q) = (x.get(i) ?? 0, y.get(i) ?? 0); if p != q { return p > q } }
+    false
+}
+
+priv fn update(now: bool) -> u8 needs { std.sys.Host } fails { Stop } {
+    let me = std.sys.Process.self_path() catch { e => fail io(e) }
+    let server = me == PROGRAM && (std.sys.Fs.exists(SERVER_UNIT) ?? false)
+    let runner = me == PROGRAM && (std.sys.Fs.exists(RUNNER_UNIT) ?? false)
+    if (server || runner) && says("id -u").trim() != "0" { fail Stop { code: 1, text: "this changes the system, so run it as root: sudo buildyard update" } }
+    let folder = std.path.parent(me) ?? "."
+    // Beside the program, so that the last step is one rename.
+    let fresh = "$folder/.buildyard-update"
+    std.sys.Fs.remove_tree(fresh) ?? ()
+    std.sys.Fs.create_dir_mode(fresh, 0o700) catch { e => fail io(e) }
+    defer { std.sys.Fs.remove_tree(fresh) ?? () }
+    let said = step<str, Stop>("Get the newest version") { (yard.run.output_of("env", ["BUILDYARD_BIN=$fresh", "sh", "-c", INSTALLER], "") catch { e => fail Stop { code: 1, text: last_lines(std.text.strip_prefix(e.said(), "env: ") ?? e.said(), 6) } }) }?
+    let version = ""
+    for l in said.split("\n") { if l.starts_with("Installed buildyard ") { version = l.split(" ")[2].clone() } }
+    if !is_newer(version, VERSION) { print("Buildyard $VERSION is the newest version\n")?; return 0 }
+    if !server && !runner {
+        std.sys.Fs.rename("$fresh/buildyard", me) catch { e => fail io(e) }
+        print("Updated from $VERSION to $version\n")?
+        return 0
+    }
+    if runner && !now && says("docker ps --quiet --filter label=buildyard.project").trim() != "" { fail Stop { code: 1, text: "steps run on this machine, and they would fail. Wait until they have ended, or use --now. Nothing was changed" } }
+
+    let kept = "$SERVER_HOME/before-update"
+    if server {
+        step<(), Stop>("Make a backup") { let _ = shell("${as_server("backup $SERVER_HOME/new-backup.tar.gz --data $SERVER_HOME")} 2>&1\ninstall -d -o buildyard -g buildyard -m 700 $SERVER_HOME/backups\nmv -f $SERVER_HOME/new-backup.tar.gz $SERVER_HOME/backups/before-$version.tar.gz\ncd $SERVER_HOME/backups && ls -t before-*.tar.gz | tail -n +4 | xargs -r rm -f")? }?
+    }
+    let started = try step<(), Stop>("Start $version") {
+        if server { let _ = shell("systemctl stop buildyard\nrm -rf $kept\ninstall -d -m 700 $kept\ncp -p $SERVER_HOME/buildyard.db* $kept/")? }
+        let _ = shell("cp -p $PROGRAM $fresh/old\nmv -f $fresh/buildyard $PROGRAM")?
+        start_again(server, runner)?
+    }
+    if started is .Err(why) {
+        let back = try step<(), Stop>("Go back to $VERSION") {
+            if server { let _ = shell("systemctl stop buildyard\nif [ -f $kept/buildyard.db ]; then rm -f $SERVER_HOME/buildyard.db*; cp -p $kept/buildyard.db* $SERVER_HOME/; fi")? }
+            let _ = shell("if [ -f $fresh/old ]; then mv -f $fresh/old $PROGRAM; fi")?
+            start_again(server, runner)?
+        }
+        if back is .Err(x) { fail Stop { code: 1, text: "$version does not work on this machine, and $VERSION did not start again.${if server { " The database of before is in $kept" } else { "" }}\n${x.text}" } }
+        if server { let _ = shell("rm -rf $kept")? }
+        fail Stop { code: 1, text: "$version does not work on this machine, so $VERSION runs again. Nothing was lost.\n${why.text}" }
+    }
+    if server { let _ = shell("rm -rf $kept")? }
+    print("\nUpdated from $VERSION to $version\n")?
+    0
+}
+
+/// Without it, systemd does not start a service again that failed several times in a row, whichever version it is.
+priv const CLEAR: str = "systemctl reset-failed"
+
+priv fn start_again(server: bool, runner: bool) needs { std.sys.Process, std.sys.Clock } fails { Stop } {
+    if server {
+        let _ = shell("$CLEAR buildyard; systemctl restart buildyard")?
+        if !healthy(40) { fail Stop { code: 1, text: "the server does not start:\n${journal("buildyard")}" } }
+    }
+    if runner { let _ = shell("$CLEAR buildyard-runner; systemctl restart buildyard-runner; sleep 3; systemctl is-active -q buildyard-runner") catch { _ => fail Stop { code: 1, text: "the runner does not start:\n${journal("buildyard-runner")}" } } }
+}

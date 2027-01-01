@@ -319,7 +319,9 @@ pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str n
     for t in tokens()? { keys.push("<div class=\"row\"><span class=\"what\"><b>${e(t.name)}</b><small>Queue ${e(t.queue)} · made ${ago(t.created_ms, now)}</small></span><form method=\"post\" action=\"/tokens/${t.id}/remove\">${token(csrf)}${button("Delete", "Deleting", "danger")}</form></div>") }
     let begin = r#"BUILDYARD_TOKEN="$(cat FILE)" buildyard runner --server "#
     begin.push(url)
-    let shown = if made == "" { "" } else { "<section class=\"box\"><h2><b>New token</b></h2><div class=\"form\"><p>It is shown only now. Save it in a file on the machine of the runner.</p>${value("Token", made)}${value("Start the runner", begin)}</div></section>" }
+    // It asks for the token, so that it is in no list of commands.
+    let setup = if url.starts_with("https://") { value("Make a Linux machine a runner", "curl -fsSL https://gothammm.github.io/buildyard/install.sh | sudo sh -s -- setup --server $url") } else { "" }
+    let shown = if made == "" { "" } else { "<section class=\"box\"><h2><b>New token</b></h2><div class=\"form\"><p>It is shown only now.</p>${value("Token", made)}${setup}${value("Or only start a runner, with the token in a file", begin)}</div></section>" }
     let own = if s.can("admin") { "<section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>" } else { "" }
     page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div>$own")
 }

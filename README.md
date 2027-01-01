@@ -31,6 +31,7 @@ The commands and the pipeline file can still change between versions.
 - **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
 - **Exact failures.** The command, its line in the pipeline file, the cause such as out of memory or a timeout, and the log line that looks like the error.
 - **Same pipeline everywhere.** `buildyard run` uses the same file, scheduler and sandboxes on your machine as the server does.
+- **One line to install.** Server, runner, HTTPS and backups on one Linux machine, and updates that undo themselves if they fail.
 - **Runners anywhere.** They connect to the server, so they need no open port. A lost runner fails its step instead of blocking the build.
 - **Webhooks** for GitHub, Gitea and Forgejo, with signatures checked.
 - **No time lost between steps.** Runners hear of new work at once. In builds of Bloodrush, each step was ready in 0.1 to 0.3 seconds, sandbox included.
@@ -83,20 +84,19 @@ buildyard run size       # one step and what it waits for
 buildyard help
 ```
 
-The server:
+### On a server
 
+One line makes a Linux machine your server, with a runner, HTTPS and a backup every night:
+
+```sh
+curl -fsSL https://gothammm.github.io/buildyard/install.sh | sudo sh -s -- setup --domain ci.example.com
 ```
-buildyard local                        # a server and two runners on this computer
-buildyard serve --url https://ci.example.com --data /var/lib/buildyard
-buildyard user add ada                 # the first person is an admin; prints a password
-BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --block-lan
-```
 
-Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190. [Run a server](https://gothammm.github.io/buildyard/docs/server/) has the whole setup with systemd, TLS, backups and updates, and [Fly.io](https://gothammm.github.io/buildyard/docs/fly/) the one for a small cloud machine.
+It shows its plan first. `sudo buildyard update` updates it later, and goes back by itself if the new version does not work. [Run a server](https://gothammm.github.io/buildyard/docs/server/) has the details, and [Fly.io](https://gothammm.github.io/buildyard/docs/fly/) the way to put only the server in the cloud.
 
-Every option can also be a variable of the environment or in a `.env` file, and `buildyard settings` shows what applies. [Configuration](https://gothammm.github.io/buildyard/docs/configuration/) has all of them, with login through Google and GitHub.
+Every option can also be a variable of the environment or in a `.env` file. [Configuration](https://gothammm.github.io/buildyard/docs/configuration/) has all of them, with login through Google and GitHub.
 
-Connect an agent with a token from your account page:
+Connect an agent with a token from your settings:
 
 ```
 claude mcp add --transport http buildyard https://ci.example.com/mcp --header "Authorization: Bearer yard_api_..."

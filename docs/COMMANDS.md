@@ -10,6 +10,8 @@
 | [`buildyard local`](#buildyard-local) | Runs the server and two runners on this computer |
 | [`buildyard serve`](#buildyard-serve) | Runs the server |
 | [`buildyard runner`](#buildyard-runner) | Runs steps for a server |
+| [`buildyard setup`](#buildyard-setup) | Makes a Linux machine a server with a runner, or only a runner |
+| [`buildyard update`](#buildyard-update) | Gets the newest version |
 | [`buildyard user add`](#buildyard-user-add) | Adds a person, or gives them another password |
 | [`buildyard backup`](#buildyard-backup) | Writes the database and the logs to one file |
 | [`buildyard restore`](#buildyard-restore) | Makes the folder of a server from a backup |
@@ -84,6 +86,33 @@ Needs a token from the page Runners in `BUILDYARD_TOKEN`. Ctrl+C or SIGTERM ends
 | `--home FOLDER` | The folder for code and repositories |
 | `--allow-host` | Allows steps with `sandbox: host` to run on this machine |
 | `--block-lan` | Steps cannot reach private addresses. Adds rules to the firewall |
+
+### buildyard setup
+
+Makes a Linux machine with systemd a server with a runner, HTTPS and a backup every night. [Run a server](SERVER.md) has the details.
+
+```sh
+sudo buildyard setup --domain ci.example.com
+sudo buildyard setup --server https://ci.example.com        # only a runner
+```
+
+It shows what it will do and asks before it changes anything. It does only what is missing, so you can run it again. A file of yours that it replaces stays beside the new one, with `.old` at its end.
+
+| Option | What it does |
+|---|---|
+| `--domain DOMAIN` | The domain of the server, which points to this machine |
+| `--server URL` | Instead of `--domain`: only a runner for the server at this address. It asks for the token, or takes it from `BUILDYARD_TOKEN` |
+| `--admin NAME` | The name of the first person, `admin` if you leave it out |
+| `--no-proxy` | Leaves out Caddy. Another program passes the domain on to `127.0.0.1:8190` |
+| `--yes` | Does not ask |
+
+### buildyard update
+
+Gets the newest release and checks it. On a machine of `setup`, run it with `sudo`: it makes a backup and restarts the server and the runner. If the new version does not work there, the old one runs again with its database.
+
+| Option | What it does |
+|---|---|
+| `--now` | Updates also while steps run on this machine. They fail then |
 
 ### buildyard user add
 

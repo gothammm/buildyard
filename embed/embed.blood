@@ -22,4 +22,7 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     let id = std.enc.hex_32(std.crypto.sha256(all))
     out.push("        _ => .None\n    }\n}\n\n/// Changes with the files, so that browsers can keep them for ever.\npriv fn version() -> str { \"${id[0..12]}\" }\n")
     std.sys.Fs.write_atomic("packages/web/assets.blood", std.bytes.of_str(out))?
+    // `buildyard update` runs the same installer.
+    let script = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(std.sys.Fs.read("scripts/install.sh")?))
+    std.sys.Fs.write_atomic("app/installer.blood", std.bytes.of_str("/// Written by `embed` from `scripts/install.sh`. Do not change it by hand.\nnamespace buildyard\n\npriv const INSTALLER: str = r##\"$script\"##\n"))?
 }

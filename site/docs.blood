@@ -10,7 +10,7 @@ priv const DOCS: [Doc; 9] = [
     Doc { file: "START", slug: "start", title: "Get started", about: "Install Buildyard and run your first build" }
     Doc { file: "PIPELINE", slug: "pipeline", title: "Pipeline file", about: "Every property of .buildyard/pipeline.yml, with examples and failure codes" }
     Doc { file: "TEAM", slug: "team", title: "Work with a server", about: "Webhooks, environments, approvals, roles and runners" }
-    Doc { file: "SERVER", slug: "server", title: "Run a server", about: "Set up a Linux machine with TLS, backups and monitoring" }
+    Doc { file: "SERVER", slug: "server", title: "Run a server", about: "One line sets up a Linux machine with runner, HTTPS and backups" }
     Doc { file: "FLY", slug: "fly", title: "Run on Fly.io", about: "Put the server on a small cloud machine, with runners of your own" }
     Doc { file: "CONFIGURATION", slug: "configuration", title: "Configuration", about: "Every setting, the .env file, and login with Google and GitHub" }
     Doc { file: "COMMANDS", slug: "commands", title: "Commands", about: "Every command of the program, its options and exit status" }

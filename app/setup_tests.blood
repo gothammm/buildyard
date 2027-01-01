@@ -1,0 +1,48 @@
+namespace buildyard
+
+priv fn plans(acts: Vec<Act>) -> Vec<str> { [a.says.clone() for a in acts] }
+
+test "setup plans what an empty machine needs, and nothing on a complete one" {
+    let o = SetupOptions { domain: "ci.example.com" }
+    let all = plan_of(o, Machine { me: "/tmp/buildyard" })?
+    assert plans(all) == ["Install curl, git, docker.io, caddy", "Install gVisor, and make it known to Docker. Containers that run go on", "Copy this program to /usr/local/bin/buildyard", "Add the system user buildyard", "Add the system user buildyard-runner", "Write /etc/buildyard/server.env", "Write /etc/systemd/system/buildyard.service", "Write /etc/systemd/system/buildyard-backup.service", "Write /etc/systemd/system/buildyard-backup.timer", "Write /etc/caddy/buildyard.caddy", "Add one line to /etc/caddy/Caddyfile", "Write /etc/systemd/system/buildyard-runner.service"]
+    let files: Vec<(str, str)> = [(CADDY, "other.example.com {\n}\n$IMPORT\n")]
+    for a in all { if a.path != "" { files.push((a.path.clone(), a.text.clone())) } }
+    let done = Machine { programs: ["docker", "git", "caddy", "curl"], gvisor: true, users: ["buildyard", "buildyard-runner"], files }
+    assert plans(plan_of(o, done)?) == []
+    // Another domain changes two files.
+    assert plans(plan_of(SetupOptions { domain: "ci.example.org" }, done)?) == ["Change /etc/buildyard/server.env", "Change /etc/caddy/buildyard.caddy"]
+}
+
+test "setup of a runner has nothing of the server" {
+    let all = plans(plan_of(SetupOptions { server: "https://ci.example.com" }, Machine {})?)
+    assert all == ["Install curl, git, docker.io", "Install gVisor, and make it known to Docker. Containers that run go on", "Add the system user buildyard-runner", "Write /etc/systemd/system/buildyard-runner.service"]
+}
+
+test "setup stops when it cannot work" {
+    let o = SetupOptions { domain: "ci.example.com" }
+    assert (try plan_of(o, Machine { web: "nginx" })) is .Err(_)
+    assert (try plan_of(SetupOptions { no_proxy: true, ..o.clone() }, Machine { web: "nginx" })) is .Ok(_)
+    assert (try plan_of(o, Machine { apt: false })) is .Err(_)
+}
+
+test "setup keeps the settings that an admin wrote" {
+    assert server_env(.Some("# mine\nBUILDYARD_URL=https://a.example.com\nBUILDYARD_ADMINS=ada@example.com\n"), "https://b.example.com") == "# mine\nBUILDYARD_URL=https://b.example.com\nBUILDYARD_ADMINS=ada@example.com\n"
+    assert server_env(.Some("BUILDYARD_RUNNERS=1\n"), "https://b.example.com") == "BUILDYARD_URL=https://b.example.com\nBUILDYARD_RUNNERS=1\n"
+}
+
+test "setup takes only plain values, because they go into scripts" {
+    for bad in ["ci", "a b.com", "a.com;reboot", "$(id).com", "-a.com", "a'.com", "https://a.com", "a.com\nx"] { assert (try read(["setup", "--domain", bad.clone()])) is .Err(_) }
+    for bad in ["http://ci.example.com", "https://a.com/", "https://a.com'x", "https://a b.com"] { assert (try read(["setup", "--server", bad.clone()])) is .Err(_) }
+    assert (try read(["setup"])) is .Err(_) && (try read(["setup", "--domain", "a.com", "--server", "https://a.com"])) is .Err(_)
+    assert (try read(["setup", "--domain", "a.com", "--admin", "x y"])) is .Err(_)
+    assert read(["setup", "--domain", "CI.example.com", "--yes"])? == (.Setup { o: SetupOptions { domain: "ci.example.com", yes: true } })
+}
+
+test "a version is newer by its numbers" {
+    assert is_newer("0.10.0", "0.9.1") && is_newer("1.0.0", "0.9.9") && !is_newer("0.6.0", "0.6.0") && !is_newer("0.5.9", "0.6.0") && !is_newer("", "0.6.0")
+}
+
+test "update has the installer of this version" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("scripts/install.sh")? == INSTALLER }
+}

@@ -1,0 +1,353 @@
+/// The command `setup`: makes a Linux machine with systemd a server with a runner, or only a runner for a server elsewhere. It shows its plan
+/// first, and does only what is missing, so it can run again after a mistake or with another domain.
+namespace buildyard
+
+@derive(Eq, Show)
+pub struct SetupOptions { pub domain: str = "", pub server: str = "", pub admin: str = "admin", pub yes: bool = false, pub no_proxy: bool = false }
+
+priv const PROGRAM: str = "/usr/local/bin/buildyard"
+priv const SERVER_HOME: str = "/var/lib/buildyard"
+priv const SERVER_UNIT: str = "/etc/systemd/system/buildyard.service"
+priv const RUNNER_UNIT: str = "/etc/systemd/system/buildyard-runner.service"
+priv const SERVER_ENV: str = "/etc/buildyard/server.env"
+priv const RUNNER_ENV: str = "/etc/buildyard/runner.env"
+priv const CADDY: str = "/etc/caddy/Caddyfile"
+priv const CADDY_OURS: str = "/etc/caddy/buildyard.caddy"
+priv const IMPORT: str = "import /etc/caddy/buildyard.caddy"
+
+/// What the machine has already.
+priv struct Machine {
+    apt: bool = true
+    /// Programs that are there, of docker, git, caddy and curl.
+    programs: Vec<str> = []
+    gvisor: bool = false
+    users: Vec<str> = []
+    files: Vec<(str, str)> = []
+    /// This program, and whether it is the one of PROGRAM already.
+    me: str = PROGRAM
+    /// Programs other than Caddy that have port 80 or 443.
+    web: str = ""
+}
+
+/// One step of the plan: a script, or a file with this text.
+@derive(Eq, Show)
+priv struct Act { says: str, script: str = "", path: str = "", text: str = "", mode: u32 = 0o644 }
+
+priv fn Machine.text(m: Machine, path: str) -> Option<str> { for f in m.files { if f.0 == path { return .Some(f.1.clone()) } }; .None }
+
+priv fn Machine.put(m: Machine, mut acts: Vec<Act>, path: str, text: str, mode: u32) {
+    if m.text(path) == .Some(text.clone()) { return }
+    acts.push(Act { says: if m.text(path).is_some() { "Change $path" } else { "Write $path" }, path: path.clone(), text: text.clone(), mode })
+}
+
+priv const SERVER_SERVICE: str = r#"[Unit]
+Description=Buildyard server
+After=network-online.target
+Wants=network-online.target
+# Goes on trying, however often it fails.
+StartLimitIntervalSec=0
+
+[Service]
+User=buildyard
+StateDirectory=buildyard
+StateDirectoryMode=0700
+UMask=0077
+Environment=BUILDYARD_ENV_FILE=none
+EnvironmentFile=/etc/buildyard/server.env
+ExecStart=/usr/local/bin/buildyard serve
+Restart=always
+RestartSec=2
+# The pages stay quick while steps run.
+CPUWeight=400
+OOMScoreAdjust=-500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+"#
+
+priv const RUNNER_SERVICE: str = r#"[Unit]
+Description=Buildyard runner
+After=network-online.target docker.service buildyard.service
+Wants=network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+User=buildyard-runner
+SupplementaryGroups=docker
+StateDirectory=buildyard-runner
+StateDirectoryMode=0700
+Environment=BUILDYARD_ENV_FILE=none BUILDYARD_RUNNER_HOME=/var/lib/buildyard-runner
+EnvironmentFile=/etc/buildyard/runner.env
+ExecStart=/usr/local/bin/buildyard runner --block-lan
+Restart=always
+RestartSec=2
+TimeoutStopSec=40
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"#
+
+priv const BACKUP_SERVICE: str = r#"[Unit]
+Description=Backup of Buildyard
+
+[Service]
+Type=oneshot
+User=buildyard
+StateDirectory=buildyard
+StateDirectoryMode=0700
+UMask=0077
+Environment=BUILDYARD_ENV_FILE=none
+WorkingDirectory=/var/lib/buildyard
+# One for each day of the week, so seven are kept.
+ExecStart=/bin/sh -ec 'mkdir -p backups; rm -f backups/new.tar.gz; /usr/local/bin/buildyard backup backups/new.tar.gz --data /var/lib/buildyard; mv backups/new.tar.gz backups/day-$$(date +%%u).tar.gz'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+"#
+
+priv const BACKUP_TIMER: str = r#"[Unit]
+Description=Backup of Buildyard every night
+
+[Timer]
+OnCalendar=*-*-* 03:17
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"#
+
+// The packages of gVisor are signed, and the system updates them with all others.
+priv const GVISOR: str = r#"install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://gvisor.dev/archive.key -o /etc/apt/keyrings/gvisor.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/gvisor.asc] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
+apt-get update -q
+DEBIAN_FRONTEND=noninteractive apt-get install -y -q runsc
+runsc install
+systemctl reload docker
+"#
+
+/// The settings of the server. What an admin wrote there stays, only the address changes.
+priv fn server_env(old: Option<str>, url: str) -> str {
+    let .Some(text) = old else {
+        return "# Settings of the server: https://gothammm.github.io/buildyard/docs/configuration/\n# After a change: systemctl restart buildyard\nBUILDYARD_URL=$url\nBUILDYARD_DATA=$SERVER_HOME\n"
+    }
+    let out: Vec<str> = []
+    let found = false
+    for l in text.split("\n") { if l.trim().starts_with("BUILDYARD_URL=") { out.push("BUILDYARD_URL=$url"); found = true } else { out.push(l.clone()) } }
+    if !found { return "BUILDYARD_URL=$url\n$text" }
+    std.text.join(out, "\n")
+}
+
+/// Everything before the programs start. The first person, the token of the runner and the start come after it.
+priv fn plan_of(o: SetupOptions, m: Machine) -> Vec<Act> fails { Stop } {
+    let whole = o.server == ""
+    let acts: Vec<Act> = []
+    if whole && !o.no_proxy && m.web != "" { fail Stop { code: 1, text: "${m.web} has port 80 or 443 already. Let it pass ${o.domain} on to 127.0.0.1:8190, and run this again with --no-proxy" } }
+    let packages: Vec<str> = []
+    for p in [("curl", "curl"), ("git", "git"), ("docker", "docker.io"), ("caddy", "caddy")] {
+        if m.programs.contains(p.0) || (p.0 == "caddy" && (!whole || o.no_proxy)) { continue }
+        packages.push(p.1.clone())
+    }
+    if packages.len() > 0 {
+        let names = std.text.join(packages, ", ")
+        if !m.apt { fail Stop { code: 1, text: "this system has no apt. Install $names yourself, and run this again" } }
+        acts.push(Act { says: "Install $names", script: "apt-get update -q\nDEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates ${std.text.join(packages, " ")}" })
+    }
+    if !m.gvisor && m.apt { acts.push(Act { says: "Install gVisor, and make it known to Docker. Containers that run go on", script: GVISOR }) }
+    if m.me != PROGRAM { acts.push(Act { says: "Copy this program to $PROGRAM", script: "install -m 755 '${m.me}' $PROGRAM.new && mv -f $PROGRAM.new $PROGRAM" }) }
+    for u in ["buildyard", "buildyard-runner"] {
+        if m.users.contains(u) || (u == "buildyard" && !whole) { continue }
+        acts.push(Act { says: "Add the system user $u", script: "useradd --system --user-group --home-dir /var/lib/$u --shell /usr/sbin/nologin $u" })
+    }
+    if whole {
+        m.put(mut acts, SERVER_ENV, server_env(m.text(SERVER_ENV), "https://${o.domain}"), 0o600)
+        m.put(mut acts, SERVER_UNIT, SERVER_SERVICE, 0o644)
+        m.put(mut acts, "/etc/systemd/system/buildyard-backup.service", BACKUP_SERVICE, 0o644)
+        m.put(mut acts, "/etc/systemd/system/buildyard-backup.timer", BACKUP_TIMER, 0o644)
+        if !o.no_proxy {
+            m.put(mut acts, CADDY_OURS, "${o.domain} {\n\treverse_proxy 127.0.0.1:8190\n}\n", 0o644)
+            // What is in the file of Caddy stays.
+            let has = false
+            for l in (m.text(CADDY) ?? "").split("\n") { if l.trim() == IMPORT { has = true } }
+            if !has { acts.push(Act { says: "Add one line to $CADDY", script: "printf '\\n$IMPORT\\n' >> $CADDY" }) }
+        }
+    }
+    m.put(mut acts, RUNNER_UNIT, RUNNER_SERVICE, 0o644)
+    acts
+}
+
+/// Whether the runner here has a token for this server.
+priv fn Machine.linked(m: Machine, server: str) -> bool {
+    for l in (m.text(RUNNER_ENV) ?? "").split("\n") { if l.trim() == "BUILDYARD_SERVER=$server" { return true } }
+    false
+}
+
+/// Runs a script as root and gives what it said.
+priv fn shell(script: str) -> str needs { std.sys.Process } fails { Stop } {
+    yard.run.output_of("sh", ["-ec", script.clone()], "/") catch { e => fail Stop { code: 1, text: last_lines(e.said(), 12) } }
+}
+
+priv fn last_lines(text: str, n: u64) -> str {
+    let all = text.trim().split("\n")
+    if all.len() <= n { return text.trim().clone() }
+    std.text.join(all[all.len() - n..].to_vec(), "\n")
+}
+
+priv fn says(script: str) -> str needs { std.sys.Process } { (try shell(script)).ok() ?? "" }
+
+priv fn look(o: SetupOptions) -> Machine needs { std.sys.Host } fails { Stop } {
+    if says("uname -s").trim() != "Linux" || !(std.sys.Fs.exists("/run/systemd/system") ?? false) { fail Stop { code: 1, text: "setup needs Linux with systemd. On this computer, use buildyard local" } }
+    if says("id -u").trim() != "0" { fail Stop { code: 1, text: "setup changes the system, so run it as root: sudo buildyard setup ..." } }
+    let m = Machine { apt: says("command -v apt-get") != "", me: std.sys.Process.self_path() catch { e => fail io(e) } }
+    for p in ["docker", "git", "caddy", "curl"] { if says("command -v $p") != "" { m.programs.push(p.clone()) } }
+    m.gvisor = m.programs.contains("docker") && says("docker info --format '{{json .Runtimes}}'").contains("\"runsc\"")
+    for u in ["buildyard", "buildyard-runner"] { if says("id -u $u") != "" { m.users.push(u.clone()) } }
+    for f in [SERVER_ENV, RUNNER_ENV, SERVER_UNIT, RUNNER_UNIT, "/etc/systemd/system/buildyard-backup.service", "/etc/systemd/system/buildyard-backup.timer", CADDY, CADDY_OURS] {
+        let text: Option<str> = try std.sys.Fs.read_text(f)
+        if text is .Some(t) { m.files.push((f.clone(), t.clone())) }
+    }
+    for l in says("ss -Hltnp 'sport = :80 or sport = :443'").split("\n") { if l.trim() != "" && !l.contains("\"caddy\"") { m.web = (l.split("((\"").get(1) ?? "another program").split("\"")[0].clone() } }
+    m
+}
+
+/// What can go wrong later and is better known now.
+priv fn warnings(o: SetupOptions) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    if o.server == "" && says("getent ahosts '${o.domain}'") == "" { out.push("${o.domain} has no address yet. Point it to this machine, or nobody can open the pages and there is no certificate") }
+    if (std.num.parse_i64(says("awk '/^MemTotal/ {print $2}' /proc/meminfo").trim()) ?? 9_000_000) < 1_800_000 { out.push("This machine has less than 2 GB of memory, which is little for builds") }
+    if o.server == "" && !o.no_proxy && says("ufw status").contains("Status: active") { out.push("The firewall ufw is on. Open it for the pages: ufw allow 80,443/tcp") }
+    out
+}
+
+priv fn write(a: Act) needs { std.sys.Fs } fails { Stop } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(a.path) ?? "/")?
+        // Somebody may have written it by hand.
+        if std.sys.Fs.exists(a.path)? { std.sys.Fs.rename(a.path, "${a.path}.old")? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(a.path), .Truncate, a.mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(a.text))?
+    } catch { e => fail io(e) }
+}
+
+priv fn ending(good: bool, s: i64) -> str { if !good { "failed\n" } else if s > 1 { "done, $s s\n" } else { "done\n" } }
+
+/// Says what goes on, and how it ended.
+priv fn step<R, E>(text: str, f: () -> R from { f } fails E) -> R needs { std.sys.Stdio, std.sys.Clock } fails { Stop, E } {
+    print("  $text ... ")?
+    let began = std.sys.Clock.now()
+    let good = false
+    defer { std.sys.Stdio.write_out(ending(good, (std.sys.Clock.now() - began).to_i64() / 1_000_000_000)) ?? () }
+    let r = f()?
+    good = true
+    r
+}
+
+priv fn answer(question: str, hidden: bool) -> str needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    print(question)?
+    let .Ok(a) = (try shell(if hidden { "stty -echo < /dev/tty; trap 'stty echo < /dev/tty' EXIT; read -r a < /dev/tty; printf %s \"$$a\"" } else { "read -r a < /dev/tty; printf %s \"$$a\"" })) else { print("\n")?; fail Stop { code: 2, text: "nobody can answer here. Use --yes" } }
+    if hidden { print("\n")? }
+    a.trim().clone()
+}
+
+/// Waits until the server on this machine works. One that systemd had to start again and again will not.
+priv fn healthy(seconds: i64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..seconds {
+        if says("curl -fsS -m 3 http://127.0.0.1:8190/healthz 2>/dev/null").trim() == "ok" { return true }
+        if (std.num.parse_i64(says("systemctl show -P NRestarts buildyard").trim()) ?? 0) > 2 { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+    }
+    false
+}
+
+/// What a service said last, for a message about why it does not work.
+priv fn journal(unit: str) -> str needs { std.sys.Process } { says("journalctl -u $unit -n 8 --no-pager -o cat").trim().clone() }
+
+priv fn as_server(args: str) -> str { "runuser -u buildyard -- env BUILDYARD_ENV_FILE=none $PROGRAM $args" }
+
+priv fn setup(o: SetupOptions) -> u8 needs { std.sys.Host } fails { Stop } {
+    let m = look(o)?
+    let acts = plan_of(o, m)?
+    let whole = o.server == ""
+    let token = std.sys.Env.var_non_empty("BUILDYARD_TOKEN") ?? ""
+    let server = if whole { "http://127.0.0.1:8190" } else { o.server.clone() }
+    print(if whole { "This machine becomes a Buildyard server with a runner, at https://${o.domain}\n\n" } else { "This machine becomes a runner for ${o.server}\n\n" })?
+    for a in acts { print("  ${a.says}\n")? }
+    print(if whole { "  Start the server, a runner and a backup every night\n" } else { "  Start the runner\n" })?
+    for w in warnings(o) { print("\nNote: $w\n")? }
+    if !o.yes { let a = answer("\nGo on? [y/N] ", false)?; if !(a.lower() is "y" | "yes") { print("Nothing was changed\n")?; return 1 } }
+    if !whole && token == "" && !m.linked(server) {
+        token = answer("Token from the page Runners: ", true)?
+        if !token.starts_with("yard_") { fail Stop { code: 2, text: "a token begins with yard_" } }
+    }
+    print("\n")?
+    for a in acts { step<(), Stop>(a.says) { if a.script != "" { let _ = shell(a.script)? } else { write(a)? } }? }
+
+    let password = ""
+    if whole {
+        // The server makes the same folder, but the first person has to be in it before strangers can open the page.
+        let _ = shell("install -d -o buildyard -g buildyard -m 700 $SERVER_HOME")?
+        password = step<str, Stop>("Prepare the database") { shell(as_server("prepare ${o.admin} --data $SERVER_HOME"))?.trim().clone() }?
+        if !m.linked(server) { token = shell(as_server("prepare --token --data $SERVER_HOME"))?.trim().clone() }
+    }
+    if token != "" {
+        write(Act { says: "", path: RUNNER_ENV, text: "BUILDYARD_SERVER=$server\nBUILDYARD_TOKEN=$token\n", mode: 0o600 })?
+    }
+    let _ = shell("systemctl daemon-reload")?
+    if whole {
+        step<(), Stop>("Start the server") {
+            let _ = shell("systemctl enable -q buildyard buildyard-backup.timer; systemctl reset-failed buildyard; systemctl restart buildyard; systemctl start buildyard-backup.timer")?
+            if !healthy(30) { fail Stop { code: 1, text: "the server does not start:\n${journal("buildyard")}" } }
+        }?
+    }
+    step<(), Stop>("Start the runner") {
+        let _ = shell("systemctl enable -q buildyard-runner; systemctl reset-failed buildyard-runner; systemctl restart buildyard-runner; sleep 3; systemctl is-active -q buildyard-runner") catch { _ => fail Stop { code: 1, text: "the runner does not start:\n${journal("buildyard-runner")}" } }
+    }?
+    if !whole { print("\nThis machine is on the page Runners now: ${o.server}/runners\n")?; return 0 }
+    let open = o.no_proxy
+    if !o.no_proxy {
+        step<(), Stop>("Start Caddy") { let _ = shell("caddy validate --config $CADDY --adapter caddyfile 2>&1; systemctl enable -q caddy; systemctl reload-or-restart caddy")? }?
+        // Without it, everything else works already, so this is no reason to stop.
+        let _ = try step<(), Stop>("Get a certificate") {
+            for _ in 0..20 { if says("curl -fsS -m 3 https://${o.domain}/healthz 2>/dev/null").trim() == "ok" { open = true; return () }; std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000_000 }) }
+            fail Stop { code: 1, text: "" }
+        }
+    }
+    if open { print("\nBuildyard runs at https://${o.domain}\n")? } else { print("\nBuildyard runs, but https://${o.domain} does not answer yet. Check that the domain points to this machine and that ports 80 and 443 are open.\nCaddy goes on trying. What it says: journalctl -u caddy\n")? }
+    if password != "" { print("Log in as ${o.admin} with the password $password\n")? }
+    print("\nKeep a copy of $SERVER_HOME/key in a safe place. It opens the secrets, and no backup has it.\nUpdate with: sudo buildyard update\n")?
+    0
+}
+
+/// What `setup` needs from the database, as the user of the server: the password of the first person, or a token for the runner.
+priv fn prepare(name: str, data: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    let out = preparing(name, data_folder(data)?) catch { Stop { code, text } => fail Stop { code, text: text.clone() }, e => fail Stop { code: 1, text: "the database does not open: $e" } }
+    print(out)?
+    0
+}
+
+priv fn preparing(name: str, folder: str) -> str needs { std.sys.Host } fails { Stop, sql.Error } {
+    provide { bl.Log.Stderr, sql.sqlite.Open("$folder/buildyard.db", sql.sqlite.OpenOptions {}) } {
+        migrate()?
+        if name == "" { return yard.web.replace_token("runner of this machine", "default", "setup") catch { f => fail lost(f) } }
+        if yard.web.has_users() catch { f => fail lost(f) } { return "" }
+        let key = password()?
+        yard.web.set_account(name, key, "setup", "command") catch { f => fail lost(f) }
+        key
+    }
+}

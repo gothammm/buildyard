@@ -20,14 +20,15 @@ One executable. All clients use the same HTTP JSON API.
 | `buildyard start [--branch]` | Starts a build on a server from a pushed branch |
 | `buildyard backup FILE` | Writes the database and the logs of ended builds to one file, also while the server runs. Never the key |
 | `buildyard restore FILE --key KEYFILE` | Makes the folder of a server from a backup. Replaces nothing that is there |
-| `validate`, `login`, `logout`, `builds`, `build`, `logs`, `cancel`, `rebuild`, `problems`, `stats`, `update`, `mcp` | Clients and administration; `--json` on those that print data |
+| `buildyard setup`, `buildyard update` | Make a Linux machine a server or a runner, and keep it up to date |
+| `validate`, `login`, `logout`, `builds`, `build`, `logs`, `cancel`, `rebuild`, `problems`, `stats`, `mcp` | Clients and administration; `--json` on those that print data |
 
 ## Deployment
 
 | Where | What runs |
 |---|---|
 | Own machine | `local` |
-| Own Linux server, one install command | Caddy for TLS, `buildyard-server` on 127.0.0.1:8080, `buildyard-runner` as another user, daily backup. The script shows its plan before it changes anything. Without a domain the server stays on 127.0.0.1, reached by an SSH tunnel |
+| Own Linux server, one install command | `buildyard setup --domain`: Caddy for TLS, `buildyard` on 127.0.0.1:8190, `buildyard-runner` as another user, a timer for the daily backup. It shows its plan before it changes anything, and does only what is missing. `--server` instead of `--domain` makes only a runner |
 | Fly.io | `serve` only, 256 MB and a 1 GB volume. Runners are elsewhere |
 
 With server and runner on one machine, the runner needs gVisor, host steps are off, and the server has the higher CPU weight. Production should have a separate runner. `buildyard update` makes a backup first and rolls back if the new version does not become healthy. Backups: 7 days, without the key.
@@ -459,7 +460,7 @@ Later: `get_metrics`, `list_problems`, `claim_problem`, `release_problem`.
 1. **Built:** `run`, `validate`, `cache clear`: parser, scheduler, sandboxes, caches, outputs, limits, failures, logs.
 2. **Built:** `serve`, `runner`, `local`, `user add`: login, webhooks, log streaming, build pages.
 3. **Built:** environments, secrets, approvals, deployments, roles, audit trail, backups.
-4. **Built:** settings from the environment, login with Google and GitHub, API tokens, MCP, commit statuses. Next: installer, `update`, metrics.
+4. **Built:** settings from the environment, login with Google and GitHub, API tokens, MCP, commit statuses, `setup`, `update`. Next: metrics, alerts.
 5. Reports, OpenTelemetry, problems, events.
 
 ## Not in version 1

@@ -21,6 +21,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             .Work { o } => provide { std.tasks.PoolTasks } { work(o, settings)? }
             .Courier => provide { std.tasks.PoolTasks } { courier(settings)? }
             .Settings => { print(show_settings(settings))?; 0 }
+            .Setup { o } => setup(o)?
+            .Prepare { name, data } => prepare(name, data)?
+            .Update { now } => update(now)?
             .AddUser { name, data, stdin, role } => add_user(name, data, stdin, role)?
             .Backup { file, data } => backup(file, data, settings)?
             .Restore { file, data, key } => restore(file, data, key, settings)?

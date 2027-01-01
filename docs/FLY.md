@@ -75,7 +75,7 @@ Make a token on the page **Runners**. On the machine with Docker:
 BUILDYARD_TOKEN=yard_... buildyard runner --server https://my-buildyard.fly.dev --block-lan
 ```
 
-[Run a server](SERVER.md#the-runner) has the service for systemd, so the runner starts with the machine.
+[Run a server](SERVER.md#add-another-machine) has the line that makes a Linux machine a runner that starts by itself.
 
 ## Backups
 
