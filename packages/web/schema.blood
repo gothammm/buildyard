@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }] }
 }
 
 priv const FIRST: str = r#"
@@ -64,4 +64,21 @@ CREATE INDEX audit_kind ON audit (kind, id);
 CREATE INDEX audit_who ON audit (who, id);
 CREATE INDEX audit_pipeline ON audit (pipeline, id);
 CREATE INDEX jobs_deployed ON jobs (environment_id, started_ms, id);
+"#
+
+// `width` is how many steps of a build run at the same time. Builds that were open before this migration end one step at a time.
+// The token of a job or a runner is -1 once it is deleted, because its id can be used again. Every index here serves a query that runs for
+// each claim, each step or every few seconds. This SQLite does not use partial indexes.
+priv const FIFTH: str = r#"
+ALTER TABLE builds ADD COLUMN width INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE runners ADD COLUMN token_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN token_id INTEGER NOT NULL DEFAULT 0;
+DROP INDEX jobs_state;
+DROP INDEX jobs_environment;
+CREATE INDEX jobs_next ON jobs (state, queue, build_id, place);
+CREATE INDEX jobs_there ON jobs (environment_id, state, started_ms, id);
+CREATE INDEX jobs_newer ON jobs (environment_id, build_id);
+CREATE INDEX jobs_outputs ON jobs (out_bytes);
+CREATE INDEX jobs_logs ON jobs (log_bytes);
+CREATE INDEX builds_finished ON builds (finished_ms);
 "#

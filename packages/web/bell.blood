@@ -2,7 +2,7 @@
 /// gone would hold it.
 namespace yard.web
 
-/// Shorter than the 60 seconds after which a runner counts as offline, and housekeeping needs requests.
+/// Shorter than the 30 seconds after which a runner counts as offline, and housekeeping needs requests.
 priv const PATIENCE_MS: u64 = 10_000
 
 priv struct Bell {

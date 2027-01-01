@@ -133,7 +133,7 @@ pub fn spec_hash(b: Build, j: Job) -> str needs { sql.Db, bl.Log } fails { bl.Fa
 
 /// Whether a newer build has started to deploy there. Older code must not replace it.
 pub fn is_superseded(j: Job) -> bool needs { sql.Db, bl.Log } fails { bl.Fail } {
-    j.environment_id > 0 && count("SELECT count(*) AS n FROM jobs WHERE environment_id = ? AND build_id > ? AND started_ms > 0", [sql.int(j.environment_id), sql.int(j.build_id)])? > 0
+    j.environment_id > 0 && count("SELECT count(*) AS n FROM jobs INDEXED BY jobs_newer WHERE environment_id = ? AND build_id > ? AND started_ms > 0", [sql.int(j.environment_id), sql.int(j.build_id)])? > 0
 }
 
 /// A person lets a step run, or not. `spec` is what their page showed: if anything changed since then, it is a 409.

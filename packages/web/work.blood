@@ -71,7 +71,7 @@ pub fn settle(build_id: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fa
     }
     let state = if open { if asked { "canceling" } else if !busy { "blocked" } else if running || b.started_ms > 0 { "running" } else { "queued" } }
         else if asked { "canceled" } else if plan != .Passed || hard { "failed" } else if yard.core.passed(states) { "passed" } else { "canceled" }
-    let _ = change("UPDATE builds SET state = ?, finished_ms = ? WHERE id = ? AND finished_ms = 0", [sql.text(state), sql.int(if open { 0 } else { now }), sql.int(build_id)])?
+    if state != b.state || !open { let _ = change("UPDATE builds SET state = ?, finished_ms = ? WHERE id = ? AND finished_ms = 0", [sql.text(state), sql.int(if open { 0 } else { now }), sql.int(build_id)])? }
     tell(build_id)
 }
 
@@ -84,18 +84,18 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.Clai
     if !is_secret(a.claim) { fail bl.invalid("claim", "must be 64 hex digits") }
     if a.name == "" || a.name.len() > 60 || a.system.len() > 40 || a.isolation.len() > 20 || a.version.len() > 40 { fail bl.invalid("name", "must have 1 to 60 characters") }
     let now = now_ms()
-    let _ = change("INSERT INTO runners (name, queue, isolation, system, version, seen_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (queue, name) DO UPDATE SET isolation = excluded.isolation, system = excluded.system, version = excluded.version, seen_ms = excluded.seen_ms", [sql.text(a.name), sql.text(t.queue), sql.text(a.isolation), sql.text(a.system), sql.text(a.version), sql.int(now)])?
+    // Runners without work ask often, so not every time is written down.
+    let same = [sql.text(a.name), sql.text(t.queue), sql.text(a.isolation), sql.text(a.system), sql.text(a.version), sql.int(t.id)]
+    if count("SELECT count(*) AS n FROM runners WHERE name = ? AND queue = ? AND isolation = ? AND system = ? AND version = ? AND token_id = ? AND seen_ms > ${now - 5_000}", same)? == 0 {
+        let _ = change("INSERT INTO runners (name, queue, isolation, system, version, token_id, seen_ms) VALUES (?, ?, ?, ?, ?, ?, $now) ON CONFLICT (queue, name) DO UPDATE SET isolation = excluded.isolation, system = excluded.system, version = excluded.version, token_id = excluded.token_id, seen_ms = excluded.seen_ms", same)?
+    }
     let lease = hash(a.claim)
     if row_of<Job>("SELECT $J FROM jobs WHERE lease = ? AND state = 'running'", [sql.text(lease)])? is .Some(j) { return .Some(with_secrets(key, j)?) }
     let rank = match a.isolation { "gvisor" => 2u64, "container" => 1u64, _ => 0u64 }
-    for b in rows_of<Build>("SELECT $B FROM builds WHERE state IN ('queued', 'running') ORDER BY id", [])? {
-        let all = jobs(b.id)?
-        let limit: u64 = 1
-        if b.definition != "" { if (try yard.core.parse(b.definition)) is .Ok(p) { limit = p.concurrency } }
-        let busy: u64 = 0
-        for j in all { if j.state == "running" { busy += 1 } }
-        if busy >= limit { continue }
-        for j in all {
+    // Only builds with work for this queue that may run one more step, the oldest first.
+    for n in rows_of<Number>("SELECT id AS n FROM builds WHERE state IN ('queued', 'running') AND EXISTS (SELECT 1 FROM jobs q WHERE q.state = 'queued' AND q.queue = ? AND q.build_id = builds.id) AND (SELECT count(*) FROM jobs r WHERE r.build_id = builds.id AND r.state = 'running') < width ORDER BY id", [sql.text(t.queue)])? {
+        let b = build_of(n.n)?
+        for j in jobs(b.id)? {
             if j.state != "queued" || j.queue != t.queue { continue }
             if j.place != PLAN {
                 if j.on_host == 1 { if !a.host { continue } }
@@ -111,9 +111,7 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.Clai
                 let cause = refusal(b, j, key)?
                 if cause is .Some(c) { refuse(j, c)?; continue }
             }
-            // One job at a time in an environment.
-            let sets = "UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued' AND (environment_id = 0 OR NOT EXISTS (SELECT 1 FROM jobs o WHERE o.environment_id = jobs.environment_id AND o.state = 'running'))"
-            let taken = if j.environment_id > 0 { acted(sets, [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)], deployment(b, j, a.name, "started")?)? } else { change(sets, [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])? }
+            let taken = take(b, j, t, a.name, lease, now)?
             if taken == 0 { continue }
             let _ = change("UPDATE builds SET started_ms = ? WHERE id = ? AND started_ms = 0", [sql.int(now), sql.int(b.id)])?
             if j.environment_id > 0 { supersede(j, now)? }
@@ -122,6 +120,18 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.Clai
         }
     }
     .None
+}
+
+/// Makes the job the one of this runner, and says whether that worked. An environment has one running job at a time: the look and the change
+/// are one transaction. They are two statements, because an UPDATE with a subquery reads the whole table here.
+priv fn take(b: Build, j: Job, k: Token, runner: str, lease: str, now: i64) -> i64 needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let entry: Option<Act> = if j.environment_id > 0 { .Some(deployment(b, j, runner, "started")?) } else { .None }
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let busy = j.environment_id > 0 && !sql.query_as<Number>("SELECT id AS n FROM jobs WHERE environment_id = ? AND state = 'running' LIMIT 1", [sql.int(j.environment_id)])?.is_empty()
+        let n = if busy { 0 } else { sql.exec("UPDATE jobs SET state = 'running', runner = ?, token_id = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued' AND environment_id = ?", [sql.text(runner), sql.int(k.id), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id), sql.int(j.environment_id)])? }
+        if n > 0 && entry is .Some(x) { write(x, now)? }
+        n
+    } } catch { x => fail broken(x) }
 }
 
 priv fn deployment(b: Build, j: Job, who: str, now_is: str) -> Act needs { sql.Db, bl.Log } fails { bl.Fail } {
@@ -280,7 +290,7 @@ pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, st
         places.push(place_of(s, pipe, b.branch, here)?)
     }
     sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
-        let _ = sql.exec("UPDATE builds SET definition = ? WHERE id = ?", [sql.text(a.file), sql.int(b.id)])?
+        let _ = sql.exec("UPDATE builds SET definition = ?, width = ? WHERE id = ?", [sql.text(a.file), sql.int(p.concurrency.to_i64()), sql.int(b.id)])?
         for i in 0..p.steps.len() {
             let s = p.steps[i].clone()
             let t = places[i].clone()
@@ -336,7 +346,7 @@ pub fn finish(j: Job, a: yard.core.Finished) needs { sql.Db, bl.Log, bl.Live, st
 /// Ends what nobody works on any more. Any request can cause it, at most every 5 seconds.
 pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
-    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'running' AND lease_ms < ?", [sql.int(now)])? { finish(j, yard.core.Finished { run_ms: now - j.started_ms, ..yard.core.Finished.failed(.RunnerLost) })? }
+    end_lost()?
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'queued' AND queued_ms < ?", [sql.int(now - DAY_MS)])? {
         let _ = change("UPDATE jobs SET state = 'running' WHERE id = ?", [sql.int(j.id)])?
         finish(j, yard.core.Finished.failed(.NoRunner { queue: j.queue.clone() }))?
@@ -346,19 +356,45 @@ pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Cloc
         let _ = acted("UPDATE jobs SET state = 'canceled', reason = 'approval_expired', finished_ms = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.int(j.id)], Act { who: "server", via: "server", action: "approval.expired", pipeline: pipeline_of(b.pipeline_id)?.slug, what: "Nobody approved ${j.step}, build #${b.number}, in 7 days" })?
         settle(j.build_id)?
     }
-    let _ = change("DELETE FROM audit WHERE action = 'access.login_refused' AND at_ms < ?", [sql.int(now - 90 * DAY_MS)])?
+    let _ = change("DELETE FROM runners WHERE seen_ms < ?", [sql.int(now - DAY_MS)])?
+    // The kind is in an index, and the action is not.
+    let _ = change("DELETE FROM audit WHERE kind = 'access' AND action = 'access.login_refused' AND at_ms < ?", [sql.int(now - 90 * DAY_MS)])?
     // Outputs are only for the steps of the same build.
-    for j in rows_of<Job>("SELECT $J FROM jobs WHERE out_bytes > 0 AND build_id IN (SELECT id FROM builds WHERE finished_ms > 0 AND finished_ms < ?) LIMIT 20", [sql.int(now - DAY_MS)])? {
-        std.sys.Fs.remove(out_path(data, j.id)) ?? ()
-        let _ = change("UPDATE jobs SET out_bytes = 0 WHERE id = ?", [sql.int(j.id)])?
+    for j in rows_of<Number>("SELECT j.id AS n FROM jobs j CROSS JOIN builds b WHERE b.id = j.build_id AND j.out_bytes > 0 AND b.finished_ms > 0 AND b.finished_ms < ? LIMIT 20", [sql.int(now - DAY_MS)])? {
+        std.sys.Fs.remove(out_path(data, j.n)) ?? ()
+        let _ = change("UPDATE jobs SET out_bytes = 0 WHERE id = ?", [sql.int(j.n)])?
     }
     // The oldest logs go first when they need more than 500 MiB.
-    if count("SELECT coalesce(sum(log_bytes), 0) AS n FROM jobs", [])? > 524_288_000 {
+    if count("SELECT coalesce(sum(log_bytes), 0) AS n FROM jobs WHERE log_bytes > 0", [])? > 524_288_000 {
         for j in rows_of<Job>("SELECT $J FROM jobs WHERE log_bytes > 0 AND finished_ms > 0 ORDER BY id LIMIT 20", [])? {
             std.sys.Fs.remove(log_path(data, j.id)) ?? ()
             let _ = change("DELETE FROM chunks WHERE job_id = ?", [sql.int(j.id)])?
             let _ = change("UPDATE jobs SET log_bytes = 0, log_lines = 0 WHERE id = ?", [sql.int(j.id)])?
         }
+    }
+    // Old builds go, but not the newest of a pipeline and not what is in an environment now.
+    let keep: Vec<str> = ["0"]
+    for x in rows_of<Number>("SELECT id AS n FROM environments", [])? { if deployed(x.n)? is .Some(j) { keep.push("${j.build_id}") } }
+    for p in pipelines()? { for b in builds(p.id, "", 1)?.rows { keep.push("${b.id}") } }
+    for b in rows_of<Number>("SELECT id AS n FROM builds WHERE finished_ms > 0 AND finished_ms < ? AND id NOT IN (${std.text.join(keep, ", ")}) LIMIT 20", [sql.int(now - KEPT_DAYS * DAY_MS)])? {
+        for j in jobs(b.n)? { if j.log_bytes > 0 { std.sys.Fs.remove(log_path(data, j.id)) ?? () }; if j.out_bytes > 0 { std.sys.Fs.remove(out_path(data, j.id)) ?? () } }
+        let _ = change("DELETE FROM builds WHERE id = ?", [sql.int(b.n)])?
+    }
+}
+
+/// How long builds stay for reports.
+priv const KEPT_DAYS: i64 = 90
+
+/// Ends the jobs of runners that are gone.
+priv fn end_lost() needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'running' AND lease_ms < ?", [sql.int(now)])? {
+        let why = yard.core.Finished.failed(.RunnerLost)
+        if count("SELECT token_id AS n FROM jobs WHERE id = ?", [sql.int(j.id)])? < 0 {
+            why.happened = "The token of the runner was deleted while the step was running."
+            why.advice = "Start a runner with another token, then rebuild."
+        }
+        finish(j, yard.core.Finished { run_ms: now - j.started_ms, ..why })?
     }
 }
 

@@ -269,14 +269,17 @@ pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: s
     page(s, "${heading(e(title_of(b)), "$download$act", facts)}${pipes(base, all, steps, chosen.id, now)}${approval(csrf, p, b, chosen, steps, key)?}${failure(p, chosen, steps)}<section class=\"box log-box\"><h2 data-part=\"panel\">${icon(chosen.state)}<b>${e(chosen.label)}</b><span>${e(std.text.join(about, " · "))}</span></h2><div data-part=\"log\">$log</div></section>")
 }
 
+/// Runners without work ask at least every 10 seconds, and the others send a sign of life as often.
+priv const ONLINE_MS: i64 = 30_000
+
 @derive(sql.Row)
 priv struct Runner { name: str, queue: str, isolation: str, system: str, version: str, seen_ms: i64 }
 
 pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
     let list = ""
-    for r in rows_of<Runner>("SELECT name, queue, isolation, system, version, seen_ms FROM runners WHERE seen_ms > ? ORDER BY name", [sql.int(now - 7 * DAY_MS)])? {
-        let on = now - r.seen_ms < 60_000
+    for r in rows_of<Runner>("SELECT name, queue, isolation, system, version, seen_ms FROM runners ORDER BY name", [])? {
+        let on = now - r.seen_ms < ONLINE_MS
         list.push("<div class=\"row\"><span class=\"status ${if on { "passed" } else { "canceled" }}\">${icon(if on { "passed" } else { "canceled" })}${if on { "Online" } else { "Offline" }}</span><span class=\"what\"><b>${e(r.name)}</b><small>Queue ${e(r.queue)} · ${e(r.system)} · ${match r.isolation { "gvisor" => "gVisor sandbox", "container" => "Docker container", _ => "no Docker" }}</small></span><span class=\"when\"><small>${ago(r.seen_ms, now)}</small></span></div>")
     }
     if list == "" { list = "<div class=\"empty\"><b>No runners yet</b><p>A runner is a machine with Docker that runs the steps. Make a token, then start one there.</p></div>" }

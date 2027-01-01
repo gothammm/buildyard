@@ -183,7 +183,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             let made = if wrong == "" { add_token(name, queue, me.name, "page")? } else { "" }
             return bl.Resp.html(if wrong == "" { 200 } else { 422 }, runners_page(Shell { title: "Runners", here: "Runners", live: "", ..shell }, csrf, made, wrong, o.url)?)
         }
-        .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; return to("/runners") }
+        .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; end_lost()?; return to("/runners") }
         .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
         .Audit | .AuditFile | .ApiAudit => {
             let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "" }

@@ -115,8 +115,17 @@ pub fn add_token(name: str, queue: str, who: str, via: str) -> str needs { sql.D
 
 pub fn tokens() -> Vec<Token> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Token>("SELECT id, name, queue, created_ms FROM tokens ORDER BY id", [])? }
 
+/// Its runners are gone from the list, and housekeeping ends their jobs. A deployment keeps its lease of a minute at most: the runner hears of
+/// this with its next message and may need a moment to stop, and nothing else may deploy there before.
 pub fn remove_token(id: i64, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
-    for t in tokens()? { if t.id == id { let _ = acted("DELETE FROM tokens WHERE id = ?", [sql.int(id)], Act { who: who.clone(), via: via.clone(), action: "access.token_deleted", what: "Deleted the runner token ${t.name} of the queue ${t.queue}" })? } }
+    let .Some(k) = row_of<Token>("SELECT id, name, queue, created_ms FROM tokens WHERE id = ?", [sql.int(id)])? else { return }
+    let now = now_ms()
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let _ = sql.exec("DELETE FROM tokens WHERE id = ?", [sql.int(id)])?
+        let _ = sql.exec("DELETE FROM runners WHERE token_id = ?", [sql.int(id)])?
+        let _ = sql.exec("UPDATE jobs SET token_id = -1, lease_ms = CASE WHEN environment_id = 0 THEN 0 ELSE lease_ms END WHERE state = 'running' AND token_id = ?", [sql.int(id)])?
+        write(Act { who: who.clone(), via: via.clone(), action: "access.token_deleted", what: "Deleted the runner token ${k.name} of the queue ${k.queue}" }, now)?
+    } } catch { x => fail broken(x) }
 }
 
 /// The token of a runner in `authorization: Bearer`. A session of a browser never counts.
