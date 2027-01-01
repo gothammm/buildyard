@@ -137,7 +137,9 @@ Events (`problem.opened`, `approval.requested`, `build.finished`) go over SSE an
 ## Server
 
 - One process with `bl.server.serve_later_on`. One handler runs at a time, so handlers are short and make no outgoing calls.
-- Housekeeping runs with a request, at most every 5 s: expired leases, old sessions and log files. Runners ask often enough for that, and no second thread writes to the database.
+- Housekeeping runs with a request, at most every 5 s: expired leases, logs and outputs, builds after 90 days, runners that were away for a day. Runners ask often enough for that, and no second thread writes to the database. The newest build of each pipeline and what is deployed now stay.
+- All changes of a request from a runner are one transaction.
+- The SQLite of Blood uses no partial indexes, and an `UPDATE` with a subquery reads the whole table. So statements that run often are simple and have an index. Measure a new one with a large database.
 - `advance(jobs, depends, cancel) -> changes` and `claimable(queued, running, limit, busy_environments)` are pure functions. The server and `buildyard run` use the same ones.
 - `bl.jobs` is not used for CI jobs: it runs handlers in its own process and retries after a crash.
 - The server never clones. The first job of a build is a `plan` job: the runner clones and posts the file, the server parses it. It receives no secrets.
@@ -177,6 +179,8 @@ Bearer token with scope `runner:<queue>`. Job routes also need `x-lease`.
 6. `POST /api/runner/bye {name}` when the runner was stopped: it is offline at once.
 
 Requests share connections, which stay open for 20 s without use.
+
+**Deleted token.** Every request with it is a 401 from then on, and its runners leave the page. Its jobs end at once as `runner_lost`, with the token as the reason. A job with an environment ends when its lease does, after 60 s at most: the runner may need a moment to stop, and nothing else may deploy there before. A runner counts as offline 30 s after its last request.
 
 **Stop.** At SIGTERM or SIGINT, the runner takes no new job. It ends the step (TERM, 10 s, KILL), reports the job as failed because the runner was stopped, says goodbye and exits. A second signal kills the step at once. Only the mirrors stay in its folder. A runner that was killed leaves its job folder with the lease in it: the next start in the same folder removes the containers of that job, reports `runner_lost` and removes the folder. Without a next start, the lease runs out after 60 s. A lock keeps a second runner out of the same folder.
 

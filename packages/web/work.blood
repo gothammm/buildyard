@@ -373,13 +373,14 @@ pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Cloc
         }
     }
     // Old builds go, but not the newest of a pipeline and not what is in an environment now.
-    let keep: Vec<str> = ["0"]
-    for x in rows_of<Number>("SELECT id AS n FROM environments", [])? { if deployed(x.n)? is .Some(j) { keep.push("${j.build_id}") } }
-    for p in pipelines()? { for b in builds(p.id, "", 1)?.rows { keep.push("${b.id}") } }
-    for b in rows_of<Number>("SELECT id AS n FROM builds WHERE finished_ms > 0 AND finished_ms < ? AND id NOT IN (${std.text.join(keep, ", ")}) LIMIT 20", [sql.int(now - KEPT_DAYS * DAY_MS)])? {
-        for j in jobs(b.n)? { if j.log_bytes > 0 { std.sys.Fs.remove(log_path(data, j.id)) ?? () }; if j.out_bytes > 0 { std.sys.Fs.remove(out_path(data, j.id)) ?? () } }
-        let _ = change("DELETE FROM builds WHERE id = ?", [sql.int(b.n)])?
-    }
+    let keep: Vec<i64> = []
+    for x in rows_of<Number>("SELECT id AS n FROM environments", [])? { if deployed(x.n)? is .Some(j) { keep.push(j.build_id) } }
+    for p in pipelines()? { for b in builds(p.id, "", 1)?.rows { keep.push(b.id) } }
+    // A few at a time, because everybody waits for this.
+    let old: Vec<i64> = [b.n for b in rows_of<Number>("SELECT id AS n FROM builds WHERE finished_ms > 0 AND finished_ms < ? LIMIT ?", [sql.int(now - KEPT_DAYS * DAY_MS), sql.int(5 + keep.len().to_i64())])? if !keep.contains(b.n)]
+    for id in old { for j in jobs(id)? { if j.log_bytes > 0 { std.sys.Fs.remove(log_path(data, j.id)) ?? () }; if j.out_bytes > 0 { std.sys.Fs.remove(out_path(data, j.id)) ?? () } } }
+    if old.is_empty() { return }
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } { for id in old { let _ = sql.exec("DELETE FROM builds WHERE id = ?", [sql.int(id)])? } } } catch { x => fail broken(x) }
 }
 
 /// How long builds stay for reports.
