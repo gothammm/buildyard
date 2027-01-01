@@ -148,7 +148,13 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             return if device == "" { with_cookie(move r, o, marked, device_mark(o.key, name)?, 365 * 86_400) } else { r }
         }
         .Hook => return hook(o, req)?
-        .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => return for_runner(o, bell, route, req)?
+        .Wait | .GetOut | .Bye => return for_runner(o, bell, runner_token(req)?, route, req)?
+        .Claim | .Beat | .PutLog | .Plan | .PutOut | .Finish => {
+            let who = runner_token(req)?
+            // One transaction for all changes of a request, so the disk is asked once. What was changed before a refusal stays, as without it.
+            let done: Result<bl.Resp, bl.Fail> = sql.tx_write() { mut t => provide { sql.InTx(t.id()) } { try for_runner(o, bell, who, route, req) } } catch { x => fail broken(x) }
+            return done?
+        }
         _ => {}
     }
     let key = req.cookie(cookie(o)) ?? ""
@@ -325,8 +331,7 @@ priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p:
     }
 }
 
-priv fn for_runner(o: Options, bell: std.sync.Mutex<Bell>, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
-    let t = runner_token(req)?
+priv fn for_runner(o: Options, bell: std.sync.Mutex<Bell>, t: Token, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     if route == .Claim {
         return match claim(t, req.json<yard.core.ClaimAsk>()?, o.key)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204).with_header("x-rung", "${std.sync.Mutex.with(bell) { b => b.rung }}") }
     }
