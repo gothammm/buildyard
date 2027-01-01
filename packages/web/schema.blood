@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }, bl.db.Migration { version: 5, name: "fast claims and housekeeping", up: .Both(FIFTH) }, bl.db.Migration { version: 6, name: "events in the audit trail", up: .Both(SIXTH) }] }
 }
 
 priv const FIRST: str = r#"
@@ -81,4 +81,21 @@ CREATE INDEX jobs_newer ON jobs (environment_id, build_id);
 CREATE INDEX jobs_outputs ON jobs (out_bytes);
 CREATE INDEX jobs_logs ON jobs (log_bytes);
 CREATE INDEX builds_finished ON builds (finished_ms);
+"#
+
+// Entries were sentences before. Each gets an id, and what its sentence says for sure: the build, the token or the user. The sentence stays.
+priv const SIXTH: str = r#"
+ALTER TABLE audit ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN target_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN target TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN facts TEXT NOT NULL DEFAULT '[]';
+DROP TRIGGER audit_no_change;
+UPDATE audit SET event_id = 'evt_' || lower(hex(randomblob(12)));
+UPDATE audit SET target_kind = 'build', target = pipeline || ' #' || CAST(substr(what, instr(what, '#') + 1) AS INTEGER) WHERE kind IN ('build', 'deploy', 'approval') AND instr(what, '#') > 0;
+UPDATE audit SET target_kind = 'token', target = substr(what, 23, instr(what, ' for the queue ') - 23) WHERE action = 'access.token_added' AND instr(what, ' for the queue ') > 23;
+UPDATE audit SET target_kind = 'token', target = substr(what, 26, instr(what, ' of the queue ') - 26) WHERE action = 'access.token_deleted' AND instr(what, ' of the queue ') > 26;
+UPDATE audit SET target_kind = 'user', target = substr(what, 16) WHERE action = 'access.user_added';
+UPDATE audit SET target_kind = 'pipeline', target = pipeline WHERE action = 'pipeline.added';
+CREATE TRIGGER audit_no_change BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
+CREATE UNIQUE INDEX audit_event ON audit (event_id);
 "#

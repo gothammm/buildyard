@@ -197,11 +197,11 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; end_lost()?; return to("/runners") }
         .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
         .Audit | .AuditFile | .ApiAudit => {
-            let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "" }
+            let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "", event: req.query("event") ?? "" }
             if route == .AuditFile { return bl.Resp.bytes(200, std.bytes.of_str(csv_of(c)?), "text/csv; charset=utf-8").with_header("content-disposition", "attachment; filename=\"audit.csv\"") }
             if route == .ApiAudit {
                 let p = notes(c, req.query("cursor") ?? "", limit(req)?)?
-                return bl.Resp.json(200, AuditPart { items: p.rows.clone(), newer: p.newer.clone(), older: p.older.clone() })
+                return bl.Resp.json(200, AuditPart { items: [n.event() for n in p.rows], newer: p.newer.clone(), older: p.older.clone() })
             }
             return bl.Resp.html(200, audit_page(Shell { title: "Audit trail", here: "Audit", live: "", ..shell }, c, req.query("cursor") ?? "")?)
         }
@@ -276,7 +276,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
 // Lists for programs. `newer` and `older` are cursors for the next request, and empty at the ends.
 
 @derive(std.Json)
-priv struct AuditPart { items: Vec<Note>, newer: str, older: str }
+priv struct AuditPart { items: Vec<Event>, newer: str, older: str }
 @derive(std.Json)
 priv struct BuildItem { number: i64, state: str, source: str, branch: str, commit: str, message: str, author: str, started_by: str, created_ms: i64, started_ms: i64, finished_ms: i64 }
 @derive(std.Json)

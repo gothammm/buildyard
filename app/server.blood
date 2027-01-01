@@ -83,8 +83,7 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
         defer stop_all(move children)
         if o.runners > 0 {
             // The token is new at each start, and only these runners know it.
-            for t in yard.web.tokens() catch { f => fail lost(f) } { if t.name == OWN { yard.web.remove_token(t.id, "server", "server") catch { f => fail lost(f) } } }
-            let token = yard.web.add_token(OWN, "default", "server", "server") catch { f => fail lost(f) }
+            let token = yard.web.replace_token(OWN, "default", "server") catch { f => fail lost(f) }
             let me = std.sys.Process.self_path() catch { e => fail io(e) }
             for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
         }

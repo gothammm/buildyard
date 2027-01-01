@@ -2,17 +2,63 @@
 /// The database refuses to change or delete entries. Values of variables and secrets, passwords and tokens are never in it.
 namespace yard.web
 
-@derive(sql.Row, std.Json)
-pub struct Note { pub id: i64, pub at: str, pub who: str, pub via: str, pub action: str, pub pipeline: str, pub what: str }
+/// An entry as it is stored. `facts` is a list of `Fact` as JSON. `what` is a sentence, and only entries of before version 0.4.0 have one.
+@derive(sql.Row)
+pub struct Note { pub id: i64, pub event_id: str, pub at: str, pub who: str, pub via: str, pub action: str, pub target_kind: str, pub target: str, pub pipeline: str, pub facts: str, pub what: str }
 
-/// `via` is page, webhook, command, runner or server. The part of `action` before the dot is one of `GROUPS`.
-pub struct Act { pub who: str, pub via: str = "page", pub action: str, pub pipeline: str = "", pub what: str }
+/// Something that belongs to an event, such as the branch of a build. `was` is the value before a change.
+@derive(std.Json)
+pub struct Fact { pub name: str, pub value: str, pub was: Option<str> = .None }
+
+/// An entry for programs.
+@derive(std.Json)
+pub struct Event { pub id: str, pub time: str, pub action: str, pub name: str, pub outcome: str, pub actor: Party, pub via: str, pub target: Option<Party>, pub pipeline: str, pub details: Vec<Fact>, pub description: str }
+
+/// Who did something, or what it was done to.
+@derive(std.Json)
+pub struct Party { pub kind: str, pub name: str }
+
+/// What to write down. `via` is page, webhook, command, runner or server. `action` is one of `ACTIONS`, and the part before its dot one of
+/// `GROUPS`. `target` is what it was done to, such as `("build", "shop #3")`.
+pub struct Act { pub who: str, pub via: str = "page", pub action: str, pub pipeline: str = "", pub target: (str, str) = NOTHING, pub facts: Vec<Fact> = [] }
+
+priv const NOTHING: (str, str) = ("", "")
 
 pub const GROUPS: [(str, str); 6] = [("build", "Builds"), ("deploy", "Deployments"), ("approval", "Approvals"), ("environment", "Environments and secrets"), ("pipeline", "Pipelines"), ("access", "Logins, people and tokens")]
 
+/// Every action with its name.
+pub const ACTIONS: [(str, str); 25] = [
+    ("build.started", "Build started"), ("build.rebuilt", "Build restarted"), ("build.canceled", "Build canceled")
+    ("deploy.started", "Deployment started"), ("deploy.passed", "Deployment passed"), ("deploy.failed", "Deployment failed"), ("deploy.canceled", "Deployment canceled")
+    ("approval.approved", "Step approved"), ("approval.rejected", "Step rejected"), ("approval.expired", "Approval expired")
+    ("environment.added", "Environment added"), ("environment.changed", "Environment changed"), ("environment.deleted", "Environment deleted")
+    ("environment.secret_set", "Secret set"), ("environment.variable_set", "Variable set"), ("environment.variable_deleted", "Variable deleted")
+    ("pipeline.added", "Pipeline added")
+    ("access.login", "Logged in"), ("access.login_refused", "Login refused"), ("access.logout", "Logged out")
+    ("access.user_added", "User added"), ("access.password_changed", "Password changed")
+    ("access.token_added", "Runner token added"), ("access.token_replaced", "Runner token replaced"), ("access.token_deleted", "Runner token deleted")
+]
+
+pub fn Note.title(n: Note) -> str { for a in ACTIONS { if a.0 == n.action { return a.1.clone() } }; n.action.clone() }
+
+pub fn Note.outcome(n: Note) -> str {
+    match n.action { "access.login_refused" => "refused", "deploy.failed" => "failed", "deploy.canceled" => "canceled", "approval.expired" => "expired", _ => "success" }
+}
+
+pub fn Note.actor_kind(n: Note) -> str { if n.via == "page" { "user" } else { n.via.clone() } }
+
+pub fn Note.details(n: Note) -> Vec<Fact> { std.json.decode<Vec<Fact>>(n.facts) ?? [] }
+
+pub fn Note.event(n: Note) -> Event {
+    Event { id: n.event_id.clone(), time: n.at.clone(), action: n.action.clone(), name: n.title(), outcome: n.outcome(), actor: Party { kind: n.actor_kind(), name: n.who.clone() }, via: n.via.clone(), target: if n.target == "" { .None } else { .Some(Party { kind: n.target_kind.clone(), name: n.target.clone() }) }, pipeline: n.pipeline.clone(), details: n.details(), description: n.what.clone() }
+}
+
+priv fn told(name: str, value: str) -> Fact { Fact { name: name.clone(), value: value.clone() } }
+
 /// Writes an entry. Call it in the transaction of the change.
 priv fn write(a: Act, now: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO audit (at_ms, who, via, kind, action, pipeline, what) VALUES (?, ?, ?, ?, ?, ?, ?)", [sql.int(now), sql.text(a.who), sql.text(a.via), sql.text(a.action.split(".")[0].clone()), sql.text(a.action), sql.text(a.pipeline), sql.text(short(a.what, 1_000))])?
+    let facts = [Fact { value: short(f.value, 1_000), ..f.clone() } for f in a.facts if f.value != "" || f.was.is_some()]
+    let _ = sql.exec("INSERT INTO audit (event_id, at_ms, who, via, kind, action, pipeline, target_kind, target, facts, what) VALUES ('evt_' || lower(hex(randomblob(12))), ?, ?, ?, ?, ?, ?, ?, ?, ?, '')", [sql.int(now), sql.text(a.who), sql.text(a.via), sql.text(a.action.split(".")[0].clone()), sql.text(a.action), sql.text(a.pipeline), sql.text(a.target.0), sql.text(a.target.1), sql.text(std.json.encode(facts))])?
 }
 
 /// Writes an entry for something that changes no other table.
@@ -31,11 +77,12 @@ priv fn acted(s: str, params: [sql.Val], a: Act) -> i64 needs { sql.Db, bl.Log, 
 }
 
 /// What to show. Empty is everything.
-pub struct Chosen { pub who: str = "", pub group: str = "", pub pipeline: str = "" }
+pub struct Chosen { pub who: str = "", pub group: str = "", pub pipeline: str = "", pub event: str = "" }
 
 pub fn notes(c: Chosen, cursor: str, many: i64) -> Part<Note> needs { sql.Db, bl.Log } fails { bl.Fail } {
-    let l = Listing { columns: "id, strftime('%Y-%m-%d %H:%M:%S', at_ms / 1000, 'unixepoch') AS at, who, via, action, pipeline, what", table: "audit", keys: ["id"] }
+    let l = Listing { columns: "id, event_id, strftime('%Y-%m-%dT%H:%M:%fZ', at_ms / 1000.0, 'unixepoch') AS at, who, via, action, target_kind, target, pipeline, facts, what", table: "audit", keys: ["id"] }
     if c.who != "" { l.only("who = ?", [sql.text(c.who)]) }
+    if c.event != "" { l.only("event_id = ?", [sql.text(c.event)]) }
     if c.pipeline != "" { l.only("pipeline = ?", [sql.text(c.pipeline)]) }
     for g in GROUPS { if g.0 == c.group { l.only("kind = ?", [sql.text(g.0)]) } }
     part_of<Note>(l, cursor, many, { n => [n.id] })?
@@ -57,11 +104,16 @@ pub fn people() -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } {
 }
 
 /// A table for other programs. Spreadsheets would run a text that starts like a formula, so those get a ' before.
-priv const CSV_HEAD: str = "id,time_utc,who,via,action,pipeline,what\r\n"
+priv const CSV_HEAD: str = "event_id,time,action,name,outcome,actor_type,actor,via,target_type,target,pipeline,details\r\n"
 
 pub fn csv(list: Vec<Note>) -> str {
     let out = ""
-    for n in list { out.push("${n.id},${n.at},${cell(n.who)},${cell(n.via)},${cell(n.action)},${cell(n.pipeline)},${cell(n.what)}\r\n") }
+    for n in list {
+        let more = [if f.was is .Some(w) { "${f.name}: ${f.value} (was ${w})" } else { "${f.name}: ${f.value}" } for f in n.details()]
+        if n.what != "" { more.push(n.what.clone()) }
+        let cells = [cell(s) for s in [n.action.clone(), n.title(), n.outcome(), n.actor_kind(), n.who.clone(), n.via.clone(), n.target_kind.clone(), n.target.clone(), n.pipeline.clone(), std.text.join(more, "; ")]]
+        out.push("${n.event_id},${n.at},${std.text.join(cells, ",")}\r\n")
+    }
     out
 }
 

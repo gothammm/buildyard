@@ -56,7 +56,7 @@ pub fn set_account(name: str, password: str, who: str, via: str) needs { sql.Db,
     let salt = std.sys.Random.bytes(16) catch { _ => fail bl.Fail.Internal }
     let stored = sealed(password, salt)?
     let known = count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? > 0
-    let _ = acted("INSERT INTO users (name, password, created_ms) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, what: if known { "Changed the password of $name" } else { "Added the user $name" } })?
+    let _ = acted("INSERT INTO users (name, password, created_ms) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, target: ("user", name.clone()) })?
     let _ = change("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = ?)", [sql.text(name)])?
 }
 
@@ -80,11 +80,11 @@ pub fn log_in(name: str, password: str, device: str) -> str needs { sql.Db, bl.L
     if !good {
         let _ = change("INSERT INTO refused (at_ms, name) VALUES (?, ?)", [sql.int(now), sql.text(who)])?
         // What was typed as an unknown name is not written down: it could be a password.
-        record(Act { who: if found is .Some(u) { u.name.clone() } else { "unknown" }, action: "access.login_refused", what: if found.is_some() { "Login refused, wrong password" } else { "Login refused, there is no such user" } })?
+        record(Act { who: if found is .Some(u) { u.name.clone() } else { "unknown" }, action: "access.login_refused", facts: [told("Reason", if found.is_some() { "Wrong password" } else { "No such user" })] })?
         fail .Unauthorized
     }
     let .Some(u) = found else { fail .Unauthorized }
-    record(Act { who: u.name.clone(), action: "access.login", what: "Logged in" })?
+    record(Act { who: u.name.clone(), action: "access.login" })?
     new_session(u.id)?
 }
 
@@ -101,7 +101,7 @@ pub fn person(key: str) -> Option<User> needs { sql.Db, bl.Log, std.sys.Clock } 
     row_of<User>("SELECT u.id AS id, u.name AS name, u.password AS password FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.expires_ms > ?", [sql.text(hash(key)), sql.int(now_ms())])?
 }
 
-pub fn log_out(key: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = acted("DELETE FROM sessions WHERE id = ?", [sql.text(hash(key))], Act { who: who.clone(), action: "access.logout", what: "Logged out" })? }
+pub fn log_out(key: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = acted("DELETE FROM sessions WHERE id = ?", [sql.text(hash(key))], Act { who: who.clone(), action: "access.logout" })? }
 
 @derive(sql.Row)
 pub struct Token { pub id: i64, pub name: str, pub queue: str, pub created_ms: i64 }
@@ -109,11 +109,30 @@ pub struct Token { pub id: i64, pub name: str, pub queue: str, pub created_ms: i
 /// A token with which runners take the jobs of a queue. This is the only time that it is shown.
 pub fn add_token(name: str, queue: str, who: str, via: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let key = "yard_${secret()?}"
-    let _ = acted("INSERT INTO tokens (hash, name, queue, created_ms) VALUES (?, ?, ?, ?)", [sql.text(hash(key)), sql.text(name), sql.text(queue), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: "access.token_added", what: "Made the runner token $name for the queue $queue" })?
+    let _ = acted("INSERT INTO tokens (hash, name, queue, created_ms) VALUES (?, ?, ?, ?)", [sql.text(hash(key)), sql.text(name), sql.text(queue), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: "access.token_added", target: ("token", name.clone()), facts: [told("Queue", queue)] })?
+    key
+}
+
+/// Puts a new token in the place of all with this name, for the runners that a server starts itself.
+pub fn replace_token(name: str, queue: str, who: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    let key = "yard_${secret()?}"
+    let now = now_ms()
+    let old = [t.id for t in tokens()? if t.name == name]
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        for id in old { drop_token(id)? }
+        let _ = sql.exec("INSERT INTO tokens (hash, name, queue, created_ms) VALUES (?, ?, ?, ?)", [sql.text(hash(key)), sql.text(name), sql.text(queue), sql.int(now)])?
+        write(Act { who: who.clone(), via: "server", action: if old.is_empty() { "access.token_added" } else { "access.token_replaced" }, target: ("token", name.clone()), facts: [told("Queue", queue)] }, now)?
+    } } catch { x => fail broken(x) }
     key
 }
 
 pub fn tokens() -> Vec<Token> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Token>("SELECT id, name, queue, created_ms FROM tokens ORDER BY id", [])? }
+
+priv fn drop_token(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM tokens WHERE id = ?", [sql.int(id)])?
+    let _ = sql.exec("DELETE FROM runners WHERE token_id = ?", [sql.int(id)])?
+    let _ = sql.exec("UPDATE jobs SET token_id = -1, lease_ms = CASE WHEN environment_id = 0 THEN 0 ELSE lease_ms END WHERE state = 'running' AND token_id = ?", [sql.int(id)])?
+}
 
 /// Its runners are gone from the list, and housekeeping ends their jobs. A deployment keeps its lease of a minute at most: the runner hears of
 /// this with its next message and may need a moment to stop, and nothing else may deploy there before.
@@ -121,10 +140,8 @@ pub fn remove_token(id: i64, who: str, via: str) needs { sql.Db, bl.Log, std.sys
     let .Some(k) = row_of<Token>("SELECT id, name, queue, created_ms FROM tokens WHERE id = ?", [sql.int(id)])? else { return }
     let now = now_ms()
     sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
-        let _ = sql.exec("DELETE FROM tokens WHERE id = ?", [sql.int(id)])?
-        let _ = sql.exec("DELETE FROM runners WHERE token_id = ?", [sql.int(id)])?
-        let _ = sql.exec("UPDATE jobs SET token_id = -1, lease_ms = CASE WHEN environment_id = 0 THEN 0 ELSE lease_ms END WHERE state = 'running' AND token_id = ?", [sql.int(id)])?
-        write(Act { who: who.clone(), via: via.clone(), action: "access.token_deleted", what: "Deleted the runner token ${k.name} of the queue ${k.queue}" }, now)?
+        drop_token(id)?
+        write(Act { who: who.clone(), via: via.clone(), action: "access.token_deleted", target: ("token", k.name.clone()), facts: [told("Queue", k.queue)] }, now)?
     } } catch { x => fail broken(x) }
 }
 

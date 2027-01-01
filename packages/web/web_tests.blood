@@ -353,7 +353,7 @@ test "a step of an environment waits for a person, and only the steps that name 
         assert got(build(p.id, b.number)?)?.state == "passed"
         // Neither the database nor the list of changes has the value.
         for v in variables(got(environment(p.id, "production")?)?.id)? { assert !v.sealed.contains(SECRET) && (v.secret == 0 || shown_value(SEALING, v)?.is_none()) }
-        for n in notes(Chosen {}, "", 50)?.rows { assert !n.what.contains(SECRET) }
+        for n in notes(Chosen {}, "", 50)?.rows { assert !"${n.what}${n.facts}${n.target}".contains(SECRET) }
     }
 }
 
@@ -461,7 +461,7 @@ test "only a person in a browser can approve, and pages never show a secret" {
         let env = get("/p/blood-rush/environments/production", key)
         assert env.status == 200 && env.body.contains("<small>Secret</small>") && !env.body.contains(SECRET)
         assert get("/p/blood-rush/environments/new", key).status == 200 && get("/p/blood-rush/environments/none", key).status == 404
-        assert get("/audit", key).body.contains("Set the secret TOKEN of production")
+        assert get("/audit", key).body.contains("Secret set")
     }
 }
 
@@ -493,7 +493,16 @@ test "every action is in the audit trail, once, with who did it" {
         assert actions(Chosen {})? == "access.token_added pipeline.added environment.added environment.secret_set environment.variable_set build.started approval.approved deploy.started deploy.passed build.canceled environment.changed environment.deleted access.token_deleted"
         assert actions(Chosen { who: "eve", group: "environment" })? == "environment.changed environment.deleted"
         assert actions(Chosen { group: "deploy", pipeline: "blood-rush" })? == "deploy.started deploy.passed" && actions(Chosen { pipeline: "other" })? == ""
-        assert notes(Chosen { group: "environment", who: "eve" }, "", 2)?.rows[1].what == "Changed the environment production: branches from \"main release/*\" to \"main\""
+        let n = notes(Chosen { group: "environment", who: "eve" }, "", 2)?.rows[1].clone()
+        // Only what is different, with the value before.
+        let f = n.details()
+        assert f.len() == 1 && f[0].name == "Branches" && f[0].value == "main" && (f[0].was.clone() ?? "") == "main release/*"
+        assert n.target_kind == "environment" && n.target == "production" && n.title() == "Environment changed" && n.event_id.starts_with("evt_") && n.event_id.len() == 28
+        let d = notes(Chosen { group: "deploy" }, "", 1)?.rows[0].event()
+        assert d.actor.kind == "runner" && d.outcome == "success" && got(d.target)?.name == "blood-rush #1" && d.details[0].value == "production"
+        // Its id finds it, and every action has a name.
+        assert ids(notes(Chosen { event: n.event_id.clone() }, "", 9)?.rows) == "${n.id}"
+        for a in notes(Chosen {}, "", 100)?.rows { assert a.title() != a.action && a.what == "" }
     }
 }
 
@@ -531,9 +540,18 @@ test "logins are in the audit trail, and what was typed is not" {
     }
 }
 
+test "a server that starts again replaces the token of its runners in one event" {
+    provide { World } {
+        let _ = ready()?
+        let one = replace_token("this server", "default", "server")?
+        let two = replace_token("this server", "default", "server")?
+        assert one != two && tokens()?.len() == 2 && actions(Chosen {})? == "access.token_added pipeline.added access.token_added access.token_replaced"
+    }
+}
+
 test "a spreadsheet does not run what is in the audit trail" {
-    let n = Note { id: 1, at: "2027-01-01 00:00:00", who: "=cmd()", via: "page", action: "a.b", pipeline: "", what: "say \"hi\"" }
-    assert csv([n]).ends_with("1,2027-01-01 00:00:00,\"'=cmd()\",\"page\",\"a.b\",\"\",\"say \"\"hi\"\"\"\r\n")
+    let n = Note { id: 1, event_id: "evt_1", at: "2027-01-01T00:00:00.000Z", who: "=cmd()", via: "page", action: "a.b", target_kind: "", target: "", pipeline: "", facts: "[{\"name\":\"Branch\",\"value\":\"new\",\"was\":\"old\"}]", what: "say \"hi\"" }
+    assert csv([n]).ends_with("evt_1,2027-01-01T00:00:00.000Z,\"a.b\",\"a.b\",\"success\",\"user\",\"'=cmd()\",\"page\",\"\",\"\",\"\",\"Branch: new (was old); say \"\"hi\"\"\"\r\n")
 }
 
 // ── Lists in parts ──
@@ -543,19 +561,19 @@ priv fn ids(rows: Vec<Note>) -> str { std.text.join(["${n.id}" for n in rows], "
 test "a list in parts shows every row once, also when new ones arrive, and the way back is the same" {
     provide { World } {
         let _ = ready()?
-        for i in 0..23 { record(Act { who: if i % 2 == 0 { "ada" } else { "eve" }, action: "build.started", what: "$i" })? }
+        for i in 0..23 { record(Act { who: if i % 2 == 0 { "ada" } else { "eve" }, action: "build.started", target: ("build", "$i") })? }
         let c = Chosen { group: "build" }
         let one = notes(c, "", 10)?
         assert one.rows.len() == 10 && one.newer == ""
-        record(Act { who: "ada", action: "build.started", what: "new" })?
+        record(Act { who: "ada", action: "build.started", target: ("build", "new") })?
         let two = notes(c, one.older, 10)?
         let three = notes(c, two.older, 10)?
         assert three.rows.len() == 3 && three.older == ""
-        assert [n.what.clone() for n in two.rows][0] == "12" && three.rows[2].what == "0"
+        assert [n.target.clone() for n in two.rows][0] == "12" && three.rows[2].target == "0"
         assert ids(notes(c, three.newer, 10)?.rows) == ids(two.rows)
         // The new one is before the first part of then, so the way back ends with a full first part.
         let first = notes(c, two.newer, 10)?
-        assert ids(first.rows) == ids(one.rows) || (first.rows.len() == 10 && first.rows[0].what == "new" && first.newer == "")
+        assert ids(first.rows) == ids(one.rows) || (first.rows.len() == 10 && first.rows[0].target == "new" && first.newer == "")
         let eve = notes(Chosen { who: "eve", group: "build" }, "", 11)?
         assert eve.rows.len() == 11 && eve.older == "" && eve.newer == ""
         for bad in ["x", "o", "o1-2", "o1;DROP TABLE audit", "n9999999999999999999999"] { assert (try notes(c, bad, 10)) is .Err(_) }

@@ -316,7 +316,11 @@ CREATE TABLE variables (
 
 CREATE TABLE audit (                      -- triggers refuse UPDATE and DELETE
   id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, who TEXT NOT NULL, via TEXT NOT NULL,  -- page webhook command runner server
-  action TEXT NOT NULL, pipeline TEXT NOT NULL, what TEXT NOT NULL);
+  kind TEXT NOT NULL, action TEXT NOT NULL,              -- deploy, deploy.passed
+  event_id TEXT NOT NULL UNIQUE, pipeline TEXT NOT NULL, -- evt_ and 24 hex digits
+  target_kind TEXT NOT NULL, target TEXT NOT NULL,       -- build, shop #3
+  facts TEXT NOT NULL,                                   -- JSON: [{"name": "Branches", "value": "main", "was": "main release/*"}]
+  what TEXT NOT NULL);                                   -- a sentence, only in entries of before 0.4.0
 
 CREATE TABLE problems (
   id INTEGER PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
@@ -403,6 +407,7 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 - **Authorization:** every user is an administrator. Token scopes: `read`, `build`, `runner:<queue>`; there is no administrator token. Changes to users, tokens, pipelines, environments, secrets and outgoing webhooks require a browser session and a CSRF token, or `buildyard user add` on the server machine. `bl.auth.require_scope` accepts a browser session for any scope, so `/mcp` and runner routes require a Bearer token first. Approval and administration routes do the opposite and refuse every Bearer token.
 - **The runner believes only Git:** before it runs a step, it compares the pipeline file from the server with the one in the commit (`definition_changed`), and for an environment it fetches again and checks that the commit is in the branch (`environment_denied`). A changed database cannot bring commands to a runner. Files from steps before are not covered: a build step of the same commit decides what a deployment step finds in `outputs`.
 - **Audit trail:** the page Audit lists who did what and when: logins, also refused ones, people, runner tokens, pipelines, builds started, rebuilt and canceled, approvals, deployments, and changes to environments with the old and the new value. Values of variables and secrets, passwords and tokens are never in it, nor what was typed as an unknown name.
+  - An entry is an event: id, time, action, actor, target and details. `ACTIONS` in `packages/web/audit.blood` has every action with its name. Texts for people are made from these when a page shows them, and are not stored.
   - The entry is written in the transaction of the change: if it cannot be written, the change is not made.
   - Triggers in SQLite refuse to change or delete entries. Only refused logins go, after 90 days, because strangers can cause them. Whoever controls the machine of the server can still replace the database, so keep a copy elsewhere if you must prove something: the page gives all entries as CSV.
   - Not in it: what people only look at, webhooks with a wrong signature, and logins refused because there were too many.
@@ -422,7 +427,7 @@ Programs get the same lists as JSON, for now only with the session of a browser;
 |---|---|
 | `GET /api/pipelines/{pipeline}/builds` | |
 | `GET /api/pipelines/{pipeline}/environments/{environment}/deployments` | |
-| `GET /api/audit` | `who`, `group`, `pipeline` |
+| `GET /api/audit` | `who`, `group`, `pipeline`, `event` |
 
 Each takes `limit`, 1 to 100 and 50 without, and `cursor`. The answer is `{ "items": [...], "newer": "n120", "older": "o71" }`. Send `older` or `newer` as `cursor` for the part beside it; empty means that this is the end. Do not build cursors yourself, their form can change.
 

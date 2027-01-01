@@ -379,13 +379,43 @@ priv fn in_address(s: str) -> str {
     out
 }
 
+/// Such as 1 January 2027, from 2027-01-01.
+priv fn long_day(s: str) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let p = s.split("-")
+    "${std.num.parse_i64(p[2]) ?? 0} ${names[((std.num.parse_i64(p[1]) ?? 1) - 1).to_u64()]} ${p[0]}"
+}
+
+/// One event: a line with what, who and when, and all of it when it is open.
+priv fn entry(n: Note, open: bool) -> str {
+    let bad = n.outcome() != "success"
+    let more = "${fact("Event", "<code>${e(n.action)}</code>")}${fact("Time", "<code>${n.at[0..10]} ${n.at[11..23]} UTC</code>")}${fact("Result", "${n.outcome()[0..1].upper()}${n.outcome()[1..]}")}"
+    more.push(fact("By", "${e(n.who)} (${match n.actor_kind() { "user" => "user", "runner" => "runner", "webhook" => "webhook", "command" => "on the server machine", _ => "Buildyard itself" }})"))
+    // A build may be deleted by now, and then its page says so.
+    let name = if n.target_kind == "build" { "<a href=\"/p/${n.target.replace(" #", "/")}\">${e(n.target)}</a>" } else { e(n.target) }
+    if n.target != "" { more.push(fact("${n.target_kind[0..1].upper()}${n.target_kind[1..]}", name)) }
+    if n.pipeline != "" && n.target_kind != "build" && n.target_kind != "pipeline" { more.push(fact("Pipeline", "<a href=\"/p/${n.pipeline}\">${e(n.pipeline)}</a>")) }
+    for f in n.details() {
+        let value = if f.value == "" { "nothing" } else { f.value.clone() }
+        more.push(fact(e(f.name), if f.was is .Some(w) { "<del>${e(if w == "" { "nothing" } else { w })}</del> <ins>${e(value)}</ins>" } else if f.name == "Commit" { "<code>${e(value)}</code>" } else { e(value) }))
+    }
+    if n.what != "" { more.push(fact("Description", e(n.what))) }
+    more.push(fact("Event ID", "<a href=\"/audit?event=${n.event_id}\"><code>${n.event_id}</code></a>"))
+    let short_line = "${e(n.who)}${if n.target == "" || n.target == n.who { "" } else { " · ${e(n.target)}" }}"
+    "<details class=\"event\"${if open { " open" } else { "" }}><summary><span class=\"what${if bad { " bad" } else { "" }}\"><b>${n.title()}</b><small>$short_line</small></span><time datetime=\"${n.at}\">${n.at[11..19]}</time></summary><dl>$more</dl></details>"
+}
+
 pub fn audit_page(s: Shell, c: Chosen, cursor: str) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
     let list = ""
     let found = notes(c, cursor, 50)?
-    for n in found.rows { list.push("<div class=\"row\"><span class=\"what\"><span class=\"whole\">${e(n.what)}</span><small class=\"whole\"><b>${e(n.who)}</b>${if n.via == "page" || n.via == "runner" || n.via == n.who { "" } else { ", ${e(n.via)}" }}${if n.pipeline == "" { "" } else { " · ${e(n.pipeline)}" }} · <code>${e(n.action)}</code></small></span><time class=\"when\">${n.at}</time></div>") }
+    let day = ""
+    for n in found.rows {
+        if n.at[0..10] != day { day = n.at[0..10].clone(); list.push("<h2 class=\"day\">${long_day(day)}</h2>") }
+        list.push(entry(n, found.rows.len() == 1 && c.event != ""))
+    }
     if list == "" { list = "<div class=\"empty\"><p>Nothing like this has happened yet</p></div>" }
     let same = "who=${in_address(c.who)}&amp;group=${in_address(c.group)}&amp;pipeline=${in_address(c.pipeline)}"
-    let range = if found.rows.is_empty() { "" } else { "${found.rows[0].at[0..16]} back to ${found.rows[found.rows.len() - 1].at[0..16]}" }
+    let range = if found.rows.is_empty() { "" } else { "${found.rows[0].at[0..16].clone().replace("T", " ")} back to ${found.rows[found.rows.len() - 1].at[0..16].clone().replace("T", " ")}" }
     let groups = [(g.0.clone(), g.1.clone()) for g in GROUPS]
     let who = [(w.clone(), w.clone()) for w in people()?]
     let pipes = [(p.slug.clone(), p.name.clone()) for p in pipelines()?]

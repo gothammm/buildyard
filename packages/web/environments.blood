@@ -46,30 +46,25 @@ pub fn wrong_environment(x: Environment) -> str needs { sql.Db, bl.Log } fails {
 
 /// Adds the environment if `x.id` is 0, and changes it otherwise. Its name stays.
 pub fn save_environment(x: Environment, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
-    let approval = if x.approval == 1 { "with approval" } else { "without approval" }
-    let what = "${x.name}: branches ${x.branches}, $approval, sandbox ${x.isolation}${if x.queue == "" { "" } else { ", queue ${x.queue}" }}"
     let slug = pipeline_of(x.pipeline_id)?.slug
     if x.id == 0 {
-        let _ = acted("INSERT INTO environments (pipeline_id, name, url, branches, approval, queue, isolation, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(x.pipeline_id), sql.text(x.name), sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(now_ms())], Act { who: who.clone(), action: "environment.added", pipeline: slug, what: "Added the environment $what" })?
+        let _ = acted("INSERT INTO environments (pipeline_id, name, url, branches, approval, queue, isolation, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(x.pipeline_id), sql.text(x.name), sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(now_ms())], Act { who: who.clone(), action: "environment.added", pipeline: slug, target: ("environment", x.name.clone()), facts: [told(f.0, f.1) for f in settings(x)] })?
     } else {
         let old = environment_of(x.id)? ?? fail bl.Fail.NotFound
-        let now = "${x.name}: ${differences(old, x)}"
-        let _ = acted("UPDATE environments SET url = ?, branches = ?, approval = ?, queue = ?, isolation = ? WHERE id = ?", [sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(x.id)], Act { who: who.clone(), action: "environment.changed", pipeline: slug, what: "Changed the environment $now" })?
+        let was = settings(old)
+        let now = settings(x)
+        let facts = [Fact { name: now[i].0.clone(), value: now[i].1.clone(), was: .Some(was[i].1.clone()) } for i in 0..now.len() if now[i].1 != was[i].1]
+        let _ = acted("UPDATE environments SET url = ?, branches = ?, approval = ?, queue = ?, isolation = ? WHERE id = ?", [sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(x.id)], Act { who: who.clone(), action: "environment.changed", pipeline: slug, target: ("environment", x.name.clone()), facts })?
     }
 }
 
-priv fn differences(a: Environment, b: Environment) -> str {
-    let out: Vec<str> = []
-    for d in [("address", a.url.clone(), b.url.clone()), ("branches", a.branches.clone(), b.branches.clone()), ("approval", if a.approval == 1 { "on" } else { "off" }, if b.approval == 1 { "on" } else { "off" }), ("queue", a.queue.clone(), b.queue.clone()), ("sandbox", a.isolation.clone(), b.isolation.clone())] {
-        if d.1 != d.2 { out.push("${d.0} from \"${d.1}\" to \"${d.2}\"") }
-    }
-    if out.is_empty() { "nothing is different" } else { std.text.join(out, ", ") }
-}
+/// What the audit trail says about an environment, always in this order.
+priv fn settings(x: Environment) -> Vec<(str, str)> { [("Address", x.url.clone()), ("Branches", x.branches.clone()), ("Approval", if x.approval == 1 { "on" } else { "off" }), ("Queue", x.queue.clone()), ("Sandbox", x.isolation.clone())] }
 
 /// 409 while a job needs it.
 pub fn remove_environment(x: Environment, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     if count("SELECT count(*) AS n FROM jobs WHERE environment_id = ? AND finished_ms = 0", [sql.int(x.id)])? > 0 { fail .Conflict }
-    let _ = acted("DELETE FROM environments WHERE id = ?", [sql.int(x.id)], Act { who: who.clone(), action: "environment.deleted", pipeline: pipeline_of(x.pipeline_id)?.slug, what: "Deleted the environment ${x.name} with its variables and secrets" })?
+    let _ = acted("DELETE FROM environments WHERE id = ?", [sql.int(x.id)], Act { who: who.clone(), action: "environment.deleted", pipeline: pipeline_of(x.pipeline_id)?.slug, target: ("environment", x.name.clone()) })?
 }
 
 /// What the text is sealed for. With `secret` in it, nobody who can write to the database can turn a secret into a variable that pages show.
@@ -89,11 +84,11 @@ pub fn wrong_variable(name: str, value: str, secret: bool) -> str {
 pub fn set_variable(key: str, x: Environment, name: str, value: str, secret: bool, who: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let kind: i64 = if secret { 1 } else { 0 }
     let text = seal(key, purpose(x.id, name, kind), value)?
-    let _ = acted("INSERT INTO variables (environment_id, name, sealed, secret, updated_ms, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (environment_id, name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret, updated_ms = excluded.updated_ms, updated_by = excluded.updated_by", [sql.int(x.id), sql.text(name), sql.text(text), sql.int(kind), sql.int(now_ms()), sql.text(who)], Act { who: who.clone(), action: if secret { "environment.secret_set" } else { "environment.variable_set" }, pipeline: pipeline_of(x.pipeline_id)?.slug, what: "Set the ${if secret { "secret" } else { "variable" }} $name of ${x.name}" })?
+    let _ = acted("INSERT INTO variables (environment_id, name, sealed, secret, updated_ms, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (environment_id, name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret, updated_ms = excluded.updated_ms, updated_by = excluded.updated_by", [sql.int(x.id), sql.text(name), sql.text(text), sql.int(kind), sql.int(now_ms()), sql.text(who)], Act { who: who.clone(), action: if secret { "environment.secret_set" } else { "environment.variable_set" }, pipeline: pipeline_of(x.pipeline_id)?.slug, target: (if secret { "secret" } else { "variable" }, name.clone()), facts: [told("Environment", x.name)] })?
 }
 
 pub fn remove_variable(x: Environment, name: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
-    let _ = acted("DELETE FROM variables WHERE environment_id = ? AND name = ?", [sql.int(x.id), sql.text(name)], Act { who: who.clone(), action: "environment.variable_deleted", pipeline: pipeline_of(x.pipeline_id)?.slug, what: "Deleted $name of ${x.name}" })?
+    let _ = acted("DELETE FROM variables WHERE environment_id = ? AND name = ?", [sql.int(x.id), sql.text(name)], Act { who: who.clone(), action: "environment.variable_deleted", pipeline: pipeline_of(x.pipeline_id)?.slug, target: ("variable", name.clone()), facts: [told("Environment", x.name)] })?
 }
 
 priv fn value_of(key: str, v: Variable) -> str fails { bl.Fail } { unseal(key, purpose(v.environment_id, v.name, v.secret), v.sealed)? }
@@ -142,13 +137,11 @@ pub fn decide(j: Job, spec: str, yes: bool, who: str, words: str) needs { sql.Db
     if j.state != "blocked" || b.cancel_ms > 0 || spec != spec_hash(b, j)? { fail .Conflict }
     let now = now_ms()
     let slug = pipeline_of(b.pipeline_id)?.slug
-    let to = if j.environment == "" { "" } else { " for ${j.environment}" }
-    let more = if words == "" { "" } else { ": ${short(words, 500)}" }
     if yes {
         if is_superseded(j)? { fail .Conflict }
-        if acted("UPDATE jobs SET state = 'queued', queued_ms = ?, approved_hash = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(spec), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)], Act { who: who.clone(), action: "approval.approved", pipeline: slug, what: "Approved ${j.step}$to, build #${b.number}, commit ${b.commit_sha}$more" })? == 0 { fail .Conflict }
+        if acted("UPDATE jobs SET state = 'queued', queued_ms = ?, approved_hash = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(spec), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)], Act { who: who.clone(), action: "approval.approved", pipeline: slug.clone(), target: ("build", "$slug #${b.number}"), facts: [told("Environment", j.environment), told("Step", j.step), told("Commit", b.commit_sha), told("Note", short(words, 500))] })? == 0 { fail .Conflict }
     } else {
-        if acted("UPDATE jobs SET state = 'canceled', reason = 'rejected', finished_ms = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)], Act { who: who.clone(), action: "approval.rejected", pipeline: slug, what: "Rejected ${j.step}$to, build #${b.number}, commit ${b.commit_sha}$more" })? == 0 { fail .Conflict }
+        if acted("UPDATE jobs SET state = 'canceled', reason = 'rejected', finished_ms = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)], Act { who: who.clone(), action: "approval.rejected", pipeline: slug.clone(), target: ("build", "$slug #${b.number}"), facts: [told("Environment", j.environment), told("Step", j.step), told("Commit", b.commit_sha), told("Note", short(words, 500))] })? == 0 { fail .Conflict }
     }
     settle(b.id)?
 }

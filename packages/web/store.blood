@@ -58,7 +58,7 @@ pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str, key: 
     if slug == "new" || pipeline(slug)?.is_some() { fail bl.invalid("name", "is in use") }
     if is_reserved(queue)? { fail bl.invalid("queue", "is only for an environment") }
     if !yard.core.is_branch(default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
-    let _ = acted("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(seal(key, "hook:$slug", secret()?)?), sql.int(now_ms())], Act { who: who.clone(), action: "pipeline.added", pipeline: slug.clone(), what: "Added the pipeline $name, $repo, queue $queue" })?
+    let _ = acted("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(seal(key, "hook:$slug", secret()?)?), sql.int(now_ms())], Act { who: who.clone(), action: "pipeline.added", pipeline: slug.clone(), target: ("pipeline", slug.clone()), facts: [told("Repository", repo), told("Default branch", default_branch), told("Queue", queue)] })?
     let .Some(p) = pipeline(slug)? else { fail bl.Fail.Internal }
     p
 }
@@ -73,13 +73,14 @@ pub fn start(p: Pipeline, s: Start) -> i64 needs { sql.Db, bl.Log, std.sys.Clock
         let _ = sql.exec("INSERT INTO builds (pipeline_id, number, state, source, commit_sha, branch, message, author, definition, created_by, created_ms) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, '', ?, ?)", [sql.int(p.id), sql.int(n), sql.text(s.source), sql.text(s.commit), sql.text(s.branch), sql.text(s.message), sql.text(s.author), sql.text(s.by), sql.int(now)])?
         let _ = sql.exec("INSERT INTO jobs (build_id, place, step, label, queue, system, isolation, on_host, state, queued_ms) SELECT id, ?, 'pipeline', 'Load pipeline', ?, '', 'none', 0, 'queued', ? FROM builds WHERE pipeline_id = ? AND number = ?", [sql.int(PLAN), sql.text(p.queue), sql.int(now), sql.int(p.id), sql.int(n)])?
         let again = s.source == "rebuild"
-        write(Act { who: if s.by == "" { s.source.clone() } else { s.by.clone() }, via: if s.source == "webhook" { "webhook" } else { "page" }, action: if again { "build.rebuilt" } else { "build.started" }, pipeline: p.slug.clone(), what: "${if again { "Started a rebuild as" } else { "Started build" }} #$n, branch ${s.branch}${if s.commit == "" { "" } else { ", commit ${s.commit}" }}" }, now)?
+        write(Act { who: if s.by == "" { s.source.clone() } else { s.by.clone() }, via: if s.source == "webhook" { "webhook" } else { "page" }, action: if again { "build.rebuilt" } else { "build.started" }, pipeline: p.slug.clone(), target: ("build", "${p.slug} #$n"), facts: [told("Branch", s.branch), told("Commit", s.commit)] }, now)?
         n
     } } catch { x => fail broken(x) }
 }
 
 /// Asks a build to end. What has not started ends now, and runners hear of it with their next message.
 pub fn cancel(b: Build, who: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
-    let _ = acted("UPDATE builds SET cancel_ms = ? WHERE id = ? AND cancel_ms = 0 AND finished_ms = 0", [sql.int(now_ms()), sql.int(b.id)], Act { who: who.clone(), action: "build.canceled", pipeline: pipeline_of(b.pipeline_id)?.slug, what: "Canceled build #${b.number}" })?
+    let slug = pipeline_of(b.pipeline_id)?.slug
+    let _ = acted("UPDATE builds SET cancel_ms = ? WHERE id = ? AND cancel_ms = 0 AND finished_ms = 0", [sql.int(now_ms()), sql.int(b.id)], Act { who: who.clone(), action: "build.canceled", pipeline: slug.clone(), target: ("build", "$slug #${b.number}"), facts: [told("Branch", b.branch), told("Commit", b.commit_sha)] })?
     settle(b.id)?
 }
