@@ -1,0 +1,6 @@
+/// Writes the landing page to `site/dist`. It uses the styles, icons and fonts of the app.
+Package {
+    name: "site"
+    entry: "site.main"
+    deps: [Dep { name: "yard.web", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

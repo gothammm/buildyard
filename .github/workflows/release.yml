@@ -1,0 +1,73 @@
+# Builds the Linux executables for a tag, tries them, and puts them into a draft release with the installer.
+# scripts/publish.sh adds the macOS executable and the checksums on a Mac, and publishes it.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, name: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag is the version of the program
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^pub const VERSION. str = "\(.*\)"$/\1/p' app/main.blood)"
+      - name: Install Blood
+        run: sh scripts/install_blood.sh
+      - name: Install clang 19 and musl
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-19 lld-19 musl-tools
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+      - name: The pages in the source are those of web/
+        run: blood run embed && git diff --exit-code
+      - run: blood test
+      - run: sh scripts/release.sh
+      - name: Try it here, on a small system and on an old one
+        run: |
+          one="dist/buildyard-${{ matrix.name }}"
+          file "$one" | tee /dev/stderr | grep -qE 'static(ally|-pie) linked'
+          sh scripts/try.sh "$one"
+          for system in alpine:3.20 debian:11-slim; do
+            docker run --rm -v "$PWD:/here:ro" $system sh /here/scripts/try.sh "/here/$one"
+          done
+      - name: The server answers
+        run: |
+          "dist/buildyard-${{ matrix.name }}" serve --url http://localhost:8190 --data "$RUNNER_TEMP/data" > "$RUNNER_TEMP/log" 2>&1 &
+          for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; curl -fsSL http://localhost:8190/ | grep -q Buildyard && exit 0; done
+          cat "$RUNNER_TEMP/log"; exit 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/buildyard-linux-* scripts/install.sh --draft --verify-tag --title "Buildyard ${GITHUB_REF_NAME#v}" --generate-notes

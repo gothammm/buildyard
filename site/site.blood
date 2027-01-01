@@ -1,0 +1,74 @@
+namespace site
+
+priv const REPO: str = "https://github.com/gothammm/buildyard"
+
+/// A feature is a step of the page, with its mark on the pipe.
+priv fn feature(id: str, title: str, text: str, figure: str) -> str {
+    "<section class=\"step $id\" id=\"$id\"><span class=\"mark\">${yard.web.icon("passed")}</span><div class=\"text\"><h2>$title</h2><p>$text</p></div><div class=\"figure\">$figure</div></section>"
+}
+
+priv fn card(name: str, under: str, time: str) -> str { "<div class=\"card\"><span class=\"name\">${yard.web.icon("passed")}<b>$name</b></span><span class=\"sub\"><span>$under</span><time>$time</time></span></div>" }
+
+priv fn sandbox(name: str, command: str, facts: [str]) -> str {
+    let list = ""
+    for f in facts { list.push("<li>$f</li>") }
+    "<div class=\"cell\"><span class=\"name\">${yard.web.icon("passed")}<b>$name</b></span><code>$command</code><ul>$list</ul></div>"
+}
+
+priv fn way(title: str, commands: str, text: str) -> str { "<div class=\"box way\"><h3>$title</h3><pre>$commands</pre><p>$text</p></div>" }
+
+priv const PIPELINE: str = r#"concurrency: 2
+steps:
+  <b>- key: test</b>
+    run: npm test
+    depends_on: []
+  <b>- key: build</b>
+    run: npm run build
+    outputs: [dist]
+    depends_on: []
+  <b>- key: size</b>
+    run: du -sh dist
+    depends_on: [test, build]"#
+
+priv fn order() -> str {
+    "<div class=\"box file\"><p>.buildyard/pipeline.yml</p><pre tabindex=\"0\">$PIPELINE</pre></div><div class=\"graph\"><div>${card("test", "runner-2", "0:29")}${card("build", "runner-1", "0:23")}</div><svg width=\"60\" height=\"168\" viewBox=\"0 0 60 168\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path fill=\"var(--ok)\" d=\"M0 32h34v48h26v8h-26v48h-34v-8h26v-88h-26z\"/></svg>${card("size", "runner-1", "0:02")}</div>"
+}
+
+priv fn failure() -> str {
+    "<div class=\"box failure\"><h3 class=\"name\">${yard.web.icon("failed")}<b>compile: exit status 3</b></h3><p class=\"said\">The command ended with exit status 3. Log line 4 is the first that looks like an error.</p><dl><div><dt>Command</dt><dd><code>make app</code></dd></div><div><dt>Defined in</dt><dd><code>.buildyard/pipeline.yml:5</code></dd></div><div><dt>Ran on</dt><dd>runner-1</dd></div></dl><div class=\"rows\" tabindex=\"0\" role=\"region\" aria-label=\"Log\">${yard.web.rows([(3, "$$ make app"), (4, "error: cannot find module foo"), (5, "make: *** [app] Error 3")], 4)}</div></div>"
+}
+
+priv fn logs() -> str {
+    "<div class=\"box\"><h3 class=\"name\">${yard.web.icon("running")}<b>e2e</b><span>runner-1</span></h3><div class=\"rows\" tabindex=\"0\" role=\"region\" aria-label=\"Log\">${yard.web.rows([(472, "ok    from curl, a URL"), (473, "ok    from curl, JSON"), (474, "ok    from curl, a form"), (475, "ok    from curl, a file"), (476, "ok    from curl, credentials"), (477, "ok    from curl, a redirect")], 0)}</div></div>"
+}
+
+priv const CACHE: str = "<div class=\"bar first\"><p><b>First build, empty caches</b><code>1:31</code></p><i></i></div><div class=\"bar second\"><p><b>Second build, with caches</b><code>0:45</code></p><i></i></div><p class=\"note\">Measured with <a href=\"https://github.com/anything-that-has-blood/bloodrush\">Bloodrush</a>: five steps, each in a gVisor sandbox.</p>"
+
+priv const MORE: str = "<dl class=\"more\"><div><dt>Webhooks</dt><dd>GitHub, Gitea and Forgejo start a build with each push.</dd></div><div><dt>Accounts</dt><dd>Names and passwords, kept on your server.</dd></div><div><dt>One file of data</dt><dd>SQLite, so there is no database to run.</dd></div><div><dt>Outputs</dt><dd>Files that one step makes go to the steps that wait for it.</dd></div></dl>"
+
+priv fn blocks(size: str) -> str { "<svg class=\"blocks\" viewBox=\"0 0 12 12\" width=\"$size\" height=\"$size\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"var(--accent)\"><path d=\"M0 7h5v5h-5z\"/><path d=\"M7 7h5v5h-5z\"/><path opacity=\".5\" d=\"M3 0h6v5h-6z\"/></svg>" }
+
+priv fn page() -> str {
+    let about = "Every step in a sandbox. Every build on one page. Every failure with its exact cause."
+    let head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Buildyard: CI/CD that runs on your machine</title><meta name=\"description\" content=\"$about\"><meta property=\"og:title\" content=\"Buildyard\"><meta property=\"og:description\" content=\"$about\"><meta property=\"og:image\" content=\"https://gothammm.github.io/buildyard/build-light.png\"><link rel=\"icon\" href=\"icon.svg\"><link rel=\"preload\" href=\"head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"app.css\"><link rel=\"stylesheet\" href=\"site.css\"></head><body>"
+    let top = "<header class=\"bar\"><a class=\"home\" href=\"#\">${blocks("24")}<b>Buildyard</b></a><span class=\"alpha\">Alpha</span><nav><a href=\"#order\">Features</a><a href=\"#commands\">Commands</a><a href=\"#install\">Install</a></nav><a class=\"button\" href=\"$REPO\">GitHub</a></header>"
+    let hero = "<section class=\"hero\"><div><h1>CI/CD that runs on your machine</h1><p>$about</p><div class=\"actions\"><a class=\"button primary\" href=\"#install\">Install Buildyard</a><a class=\"button\" href=\"$REPO\">View on GitHub</a></div></div>${blocks("240")}</section><picture class=\"shot\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"build-dark.png\"><img src=\"build-light.png\" width=\"2560\" height=\"1600\" alt=\"A build in Buildyard: six steps joined by pipes, all passed, with the log of one step below\"></picture>"
+    let steps = "${feature("order", "Parallel steps, your order", "Say what each step waits for. The rest runs side by side.", order())}${
+        feature("sandbox", "A sandbox for every step", "Each step gets a container with fixed limits. Add <a href=\"https://gvisor.dev\">gVisor</a>, and it gets a separate kernel too.", "<div class=\"box machine\"><h3>Your machine</h3><div>${sandbox("check", "blood check", ["Up to 4 GB of memory", "Separate files and processes", "Removed when it ends"])}${sandbox("test", "npm test", ["Up to 2 GB of memory", "Cache: npm", "Removed when it ends"])}${sandbox("e2e", "out/e2e", ["Gets the outputs of build", "Separate files and processes", "Removed when it ends"])}</div></div>")}${
+        feature("failure", "Know why it failed", "The command, the line that defines it, the cause, and the log line to read first.", failure())}${
+        feature("cache", "Build once, reuse it", "Every step keeps a cache between builds. Other branches never write to the one of your default branch.", CACHE)}${
+        feature("logs", "Live logs, any length", "Follow a step as it runs. Even a 97 MiB log stays quick.", logs())}${
+        feature("commands", "One program, laptop to team", "Same pipeline file, same sandboxes, everywhere.", "<div class=\"ways\">${way("One project", "buildyard run", "Runs the pipeline of this folder, with your uncommitted changes. No server and no login.")}${way("Your computer", "buildyard local", "The pages, two runners and live logs on your computer.")}${way("Your team", "buildyard serve\nbuildyard runner", "A server with login and webhooks. Runners connect to it from any machine, without an open port.")}</div>$MORE")}"
+    let end = "<section class=\"install\" id=\"install\"><div class=\"box\"><div><h2>Start your first build</h2><p>All you need is Docker, on Linux or a Mac with Apple silicon. The last command prints your address and password.</p><div class=\"actions\"><a class=\"button primary\" href=\"$REPO\">View on GitHub</a><a class=\"button\" href=\"$REPO#use\">Read the docs</a></div></div><pre tabindex=\"0\">curl -fsSL https://gothammm.github.io/buildyard/install.sh | sh\nbuildyard local</pre></div></section>"
+    "$head$top<main>$hero$steps$end</main><footer><a class=\"home\" href=\"#\">${blocks("24")}<b>Buildyard</b></a><a href=\"$REPO\">GitHub</a><a href=\"$REPO/blob/main/docs/ARCHITECTURE.md\">Architecture</a><a href=\"$REPO/releases\">Releases</a><a href=\"$REPO/blob/main/LICENSE\">MIT license</a></footer></body></html>"
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("site/dist")?
+    std.sys.Fs.write("site/dist/index.html", std.bytes.of_str(page()))?
+    // The app serves its files from /files/, and here they are next to the page.
+    std.sys.Fs.write("site/dist/app.css", std.bytes.of_str(std.sys.Fs.read_text("web/style.css")?.replace("/files/", "")))?
+    for f in ["site/site.css", "web/icon.svg", "web/fonts/head.woff2", "web/fonts/body.woff2", "web/fonts/mono.woff2", "docs/images/build-light.png", "docs/images/build-dark.png", "scripts/install.sh"] {
+        std.sys.Fs.write("site/dist/${std.path.file_name(f) ?? f}", std.sys.Fs.read(f)?)?
+    }
+}
