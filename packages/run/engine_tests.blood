@@ -1,0 +1,18 @@
+namespace yard.run
+
+layer Quiet: View { fn show(e: Event) {} }
+
+test "steps behind a soft failure and behind another branch run without the outputs of those" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/buildyard-test-${std.sys.Clock.wall().ns}"
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        std.sys.Fs.make_dir_all("$folder/code")?
+        let p = yard.core.parse("concurrency: 2\nsteps:\n  - {key: soft, sandbox: host, run: [echo x > made, exit 3], outputs: [made], soft_fail: true, depends_on: []}\n  - {key: off, sandbox: host, run: echo x > other, outputs: [other], branches: [release], depends_on: []}\n  - {key: good, sandbox: host, run: echo x > kept, outputs: [kept], depends_on: []}\n  - {key: last, sandbox: host, run: [test ! -e made, test ! -e other, test -e kept], depends_on: [soft, off, good]}\n")?
+        let states: Vec<yard.core.State> = [.Waiting, .Skipped { why: .Branch }, .Waiting, .Waiting]
+        let plan = Plan { code: "$folder/code", folder: "$folder/run", project: "p", id: "1", runtime: .None, allow_host: true, cached: false, environments: [] }
+        let reports = provide { Quiet } { run(p, plan, mut states)? }
+        assert states[0] == .Failed { soft: true }
+        assert reports[3].cause == .None
+        assert states[3] == .Passed
+    }
+}

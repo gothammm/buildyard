@@ -102,7 +102,7 @@ pub fn run(p: yard.core.Pipeline, plan: Plan, mut states: Vec<yard.core.State>) 
         for i in yard.core.claimable(states, p.concurrency) {
             states[i] = .Running
             View.show(.Started { step: i })
-            match begin(p, plan, i) {
+            match begin(p, plan, i, states) {
                 .Ok(j) => jobs.push(move j)
                 .Err(c) => {
                     states[i] = .Failed { soft: p.steps[i].soft_fail }
@@ -146,7 +146,7 @@ priv fn secrets_of(plan: Plan, step: yard.core.Step) -> Vec<(str, str)> {
 }
 
 /// Checks that the step may run here and writes its script. `turn` does the rest.
-priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64) -> Result<Job, yard.core.Cause> needs { std.sys.Fs, std.sys.Clock } {
+priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64, states: Vec<yard.core.State>) -> Result<Job, yard.core.Cause> needs { std.sys.Fs, std.sys.Clock } {
     let step = p.steps[i].clone()
     let secrets = secrets_of(plan, step)
     for name in step.secrets {
@@ -169,7 +169,8 @@ priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64) -> Result<Job, yard.cor
         tasks.push(.CopyScript)
     }
     for f in plan.inputs { tasks.push(.CopyIn { folder: f.clone() }) }
-    for d in step.depends_on { if p.steps[d].outputs.len() > 0 { tasks.push(.CopyIn { folder: "${plan.folder}/${p.steps[d].key}/outputs" }) } }
+    // After a soft failure, or on another branch, there are none.
+    for d in step.depends_on { if states[d] == .Passed && p.steps[d].outputs.len() > 0 { tasks.push(.CopyIn { folder: "${plan.folder}/${p.steps[d].key}/outputs" }) } }
     tasks.push(.Run)
     let work = if step.on_host { "$folder/work" } else { "/work" }
     let control = if step.on_host { folder.clone() } else { "/buildyard" }

@@ -259,7 +259,7 @@ With `soft_fail: true`, a failure of the step does not fail the build, and the s
   soft_fail: true
 ```
 
-> Known issue in 0.2.0: with `buildyard run`, the steps that depend on a step with `outputs` fail with `sandbox_start` when that step ended with a soft failure or was skipped by `branches`. Servers are not affected.
+> Known issue in 0.2.0, fixed in the next version: with `buildyard run`, the steps that depend on a step with `outputs` fail with `sandbox_start` when that step ended with a soft failure or was skipped by `branches`. Servers are not affected.
 
 ### `branches`
 
@@ -304,7 +304,7 @@ steps:
 
 - Paths are relative to `/work` and must stay inside of it. Patterns such as `dist/*.js` are not supported: name the folder.
 - Only direct dependencies hand over their outputs. If `c` depends on `b` and `b` on `a`, `c` gets the outputs of `a` only with `a` in its own `depends_on`. With `concurrency: 1`, a step gets the outputs of the step before it.
-- Outputs are copied only after all commands passed. A path that does not exist fails the step with `output_missing`.
+- Outputs are copied only after all commands passed. After a soft failure, or when `branches` skipped the step, the steps behind it run without them. A path that does not exist fails the step with `output_missing`.
 - On a server, the outputs of a step can have up to 50 MiB, compressed. They are deleted about a day after the build ended and cannot be downloaded from the page.
 
 ### `cache`
