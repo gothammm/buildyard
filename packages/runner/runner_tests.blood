@@ -4,3 +4,23 @@ test "a token is only sent with TLS or to this computer" {
     for s in ["https://ci.example.com", "http://127.0.0.1:8190", "http://localhost:8190"] { assert is_safe(s) }
     for s in ["http://ci.example.com", "http://127.0.0.1.example.com", "http://localhost@example.com", "ci.example.com"] { assert !is_safe(s) }
 }
+
+/// Nobody cancels the job.
+priv layer Going: yard.run.View {
+    fn show(_x: yard.run.Event) {}
+    fn goes_on() -> bool { true }
+}
+
+test "a signal ends the work on a job" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Live } {
+        provide { Signaled } {
+            provide { Going, UntilStopped } {
+                assert yard.run.View.goes_on() && Stop.times() == 0
+                std.sys.Signals.Test.inject(.Term)
+                assert !yard.run.View.goes_on() && Stop.times() == 1
+                std.sys.Signals.Test.inject(.Int)
+                assert Stop.times() == 2
+            }
+        }
+    }
+}

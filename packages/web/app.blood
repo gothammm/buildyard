@@ -2,7 +2,7 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, ApiAudit, ApiBuilds, ApiDeployments }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, ApiAudit, ApiBuilds, ApiDeployments }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
@@ -40,6 +40,8 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .post("/hooks/{slug}", .Hook)
     .get("/healthz", .Health)
     .post("/api/runner/claim", .Claim)
+    .get("/api/runner/wait", .Wait)
+    .post("/api/runner/bye", .Bye)
     .post("/api/runner/jobs/{id}/beat", .Beat)
     .put("/api/runner/jobs/{id}/log", .PutLog)
     .post("/api/runner/jobs/{id}/plan", .Plan)
@@ -60,18 +62,23 @@ pub struct Options {
     pub key: str
 }
 
-pub bundle Uses = { sql.Db, bl.Log, bl.Live, std.sys.Clock, std.sys.Random, std.sys.Fs }
+pub bundle Uses = { sql.Db, bl.Log, bl.Live, bl.Later, std.sys.Clock, std.sys.Random, std.sys.Fs }
 
 pub layer App(o: Options): bl.Web needs { Uses } {
     let tidied: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
+    let bell: std.sync.Mutex<Bell> = new_bell()
 
     fn respond(req: bl.Req) -> bl.Resp {
         let now = now_ms()
+        let rings = can_ring(req)
         if now - tidied.get() > 5_000 {
             tidied.set(now)
             tidy(o.data) catch { _ => bl.Log.error("housekeeping did not finish") }
+            rings = true
         }
-        bl.secure_headers(req) { req => answer(o, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+        let r = bl.secure_headers(req) { req => answer(o, bell, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+        if rings { ring(bell) catch { _ => bl.Log.error("waiting runners were not told") } }
+        r
     }
 }
 
@@ -93,8 +100,8 @@ priv fn why(f: bl.Fail) -> str {
     }
 }
 
-priv fn answer(o: Options, req: bl.Req) -> bl.Resp needs { Uses } {
-    match try handle(o, req) {
+priv fn answer(o: Options, bell: std.sync.Mutex<Bell>, req: bl.Req) -> bl.Resp needs { Uses } {
+    match try handle(o, bell, req) {
         .Ok(r) => r.clone()
         .Err(f) => {
             // Programs get JSON, people a page.
@@ -116,7 +123,7 @@ priv fn given(form: bl.Form, name: str) -> str { (form.field(name) ?? "").trim()
 
 priv fn theme(req: bl.Req) -> str { match req.cookie("theme") ?? "" { "light" => "light", "dark" => "dark", _ => "" } }
 
-priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let (route, req) = ROUTES.resolve(sent)?
     match route {
         .Health => return bl.Resp.text(200, "ok")
@@ -141,7 +148,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             return if device == "" { with_cookie(move r, o, marked, device_mark(o.key, name)?, 365 * 86_400) } else { r }
         }
         .Hook => return hook(o, req)?
-        .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish => return for_runner(o, route, req)?
+        .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => return for_runner(o, bell, route, req)?
         _ => {}
     }
     let key = req.cookie(cookie(o)) ?? ""
@@ -318,11 +325,13 @@ priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p:
     }
 }
 
-priv fn for_runner(o: Options, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+priv fn for_runner(o: Options, bell: std.sync.Mutex<Bell>, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let t = runner_token(req)?
     if route == .Claim {
-        return match claim(t, req.json<yard.core.ClaimAsk>()?, o.key)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204) }
+        return match claim(t, req.json<yard.core.ClaimAsk>()?, o.key)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204).with_header("x-rung", "${std.sync.Mutex.with(bell) { b => b.rung }}") }
     }
+    if route == .Wait { return wait(bell, t, number(req.query("rung"))?) }
+    if route == .Bye { bye(t, req.json<yard.core.Bye>()?.name)?; return bl.Resp.empty(204) }
     let j = leased(t, req, number(req.param("id"))?)?
     match route {
         .PutLog => { add_log(o.data, j, number(req.query("at"))?, number(req.query("lines"))?, number(req.query("raw"))?, req.bytes())?; going(j)? }

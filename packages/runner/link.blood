@@ -4,9 +4,9 @@ namespace yard.runner
 pub struct Link { pub server: str, pub token: str }
 
 /// What the server said, or that it did not answer.
-priv enum Answer { Said { status: u16, body: Vec<u8> }, Silence { why: str } }
+priv enum Answer { Said { status: u16, body: Vec<u8>, rung: str = "" }, Silence { why: str } }
 
-pub bundle Net = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+pub bundle Net = { http.Client, std.sys.Clock, std.sys.Random }
 
 /// Without TLS the token could be read on the way, so that is only for this computer.
 pub fn is_safe(server: str) -> bool {
@@ -16,19 +16,40 @@ pub fn is_safe(server: str) -> bool {
     host == "127.0.0.1" || host == "localhost"
 }
 
-priv fn ask(l: Link, move req: http.ClientRequest, lease: str) -> Answer needs { Net } {
-    let limit = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+/// Keeps connections open for the next request, and for less time than the server does.
+priv fn connections(l: Link) -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: is_safe(l.server), allow_private_ips: true, idle_pool_timeout_ms: 20_000 } }
+
+priv const LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+/// The server answers a waiting runner after 10 seconds at the latest. In between, the runner looks whether it has to stop.
+priv const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 20_000, idle_ms: 200 }
+/// For the last words of a runner that somebody waits for.
+priv const SHORT: http.ClientTimeout = http.ClientTimeout { connect_ms: 1_000, headers_ms: 2_000, total_ms: 2_000, idle_ms: 2_000 }
+
+priv fn ask(l: Link, move req: http.ClientRequest, lease: str, limit: http.ClientTimeout = LIMIT) -> Answer needs { Net } {
     let full = try { http.ClientRequest.with_header(http.ClientRequest.with_bearer(move req, l.token)?, "x-lease", lease)? }
     let .Ok(r) = full else { return .Silence { why: "the token is not valid" } }
-    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: is_safe(l.server), allow_private_ips: true }) } {
-        match try http.Client.execute(r.clone().with_timeout(limit)) {
-            .Ok(a) => .Said { status: a.status, body: a.body.clone() }
-            .Err(x) => match x.status() { .Some(s) => .Said { status: s, body: [] }, .None => .Silence { why: x.describe() } }
+    match try http.Client.execute(r.clone().with_timeout(limit)) {
+        .Ok(a) => .Said { status: a.status, body: a.body.clone(), rung: a.header("x-rung") ?? "" }
+        .Err(x) => match x.status() { .Some(s) => .Said { status: s, body: [] }, .None => .Silence { why: x.describe() } }
+    }
+}
+
+/// Waits until the server may have work, or the runner has to stop. `false` if the server did not answer.
+priv fn heard(l: Link, rung: str) -> bool needs { Net, Stop } {
+    let req = http.ClientRequest.get("${l.server}/api/runner/wait?rung=$rung").with_bearer(l.token) catch { _ => return false }
+    let r = http.Client.open(req.with_timeout(PATIENT)) catch { _ => return false }
+    let (status, _, body) = http.OpenedResponse.into_parts(move r)
+    defer http.BodyHandle.close_quiet(move body)
+    loop {
+        match try http.Client.read_body(mut body, 1_024) {
+            .Ok(c) => if c.done { return status < 300 }
+            .Err(.Request { kind: .Timeout { phase: .Idle }, .. }) => if Stop.times() > 0 { return true }
+            .Err(_) => return false
         }
     }
 }
 
-priv fn post<T: std.Json>(l: Link, path: str, lease: str, body: T) -> Answer needs { Net } { ask(l, http.ClientRequest.post("${l.server}$path").with_json(body), lease) }
+priv fn post<T: std.Json>(l: Link, path: str, lease: str, body: T, limit: http.ClientTimeout = LIMIT) -> Answer needs { Net } { ask(l, http.ClientRequest.post("${l.server}$path").with_json(body), lease, limit) }
 priv fn put(l: Link, path: str, lease: str, body: Vec<u8>) -> Answer needs { Net } { ask(l, http.ClientRequest.put("${l.server}$path").with_bytes_body(body.clone()), lease) }
 
 /// Why a job has to end before it is done.
@@ -68,7 +89,8 @@ pub service Report {
     fn line(text: str)
     fn ended() -> End
     /// Sends the rest. Gives how many lines were left out in the middle, and after which.
-    fn close() -> (i64, i64)
+    /// With `hurry`, it does not try for long.
+    fn close(hurry: bool = false) -> (i64, i64)
 }
 
 priv fn fresh() -> std.sync.Mutex<Stream> needs { std.sys.Clock } { std.sync.Mutex.new(Stream { heard: std.sys.Clock.now(), tail: std.VecDeque.new<str>() }) }
@@ -82,7 +104,7 @@ pub layer ToServer(l: Link, job: i64, lease: str): yard.run.View, Report needs {
     fn goes_on() -> bool { std.sync.Mutex.with(state) { mut s => { turn(mut s, l, job, lease); s.end == .None } } }
     fn line(text: str) { std.sync.Mutex.with(state) { mut s => add(mut s, l, job, lease, text) } }
     fn ended() -> End { std.sync.Mutex.with(state) { mut s => s.end } }
-    fn close() -> (i64, i64) { std.sync.Mutex.with(state) { mut s => { let kept = s.kept; let out = std.num.max(s.left - s.tail.len().to_i64(), 0); last(mut s, l, job, lease); (out, kept) } } }
+    fn close(hurry: bool) -> (i64, i64) { std.sync.Mutex.with(state) { mut s => { let kept = s.kept; let out = std.num.max(s.left - s.tail.len().to_i64(), 0); last(mut s, l, job, lease, hurry); (out, kept) } } }
 }
 
 priv fn add(mut s: Stream, l: Link, job: i64, lease: str, text: str) needs { Net } {
@@ -150,13 +172,13 @@ priv fn hear(mut s: Stream, a: Answer) -> bool needs { std.sys.Clock } {
     }
 }
 
-priv fn last(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
+priv fn last(mut s: Stream, l: Link, job: i64, lease: str, hurry: bool) needs { Net } {
     let out = s.left - s.tail.len().to_i64()
     if out > 0 { push(mut s, "[buildyard] $out lines were left out here: the log is longer than 64 MiB") }
     while s.tail.pop_front() is .Some(t) { push(mut s, t) }
     while s.end != .Lost && (s.lines > 0 || s.waiting.len() > 0) {
         let before = s.at
         flush(mut s, l, job, lease)
-        if s.at == before { pause(500) }
+        if s.at == before { if hurry { return }; pause(500) }
     }
 }

@@ -89,8 +89,8 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
             for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
         }
         print("Buildyard is at $url\n")?
-        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key }) } {
-            bl.server.serve_live_on(o.listen, o.port, bl.server.Limits {}) catch {
+        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, bl.Later.Memory, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key }) } {
+            bl.server.serve_later_on(o.listen, o.port, bl.server.Limits {}) catch {
                 std.sys.IoError { kind, .. } => fail Stop { code: 1, text: "cannot listen on port ${o.port}: ${std.sys.IoKind.message(kind)}" }
                 _ => fail Stop { code: 1, text: "two pages have the same address" }
             }
@@ -123,7 +123,7 @@ priv fn stop_all(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } 
     }
 }
 
-priv fn work(o: WorkOptions) -> u8 needs { std.sys.Host } fails { Stop } {
+priv fn work(o: WorkOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let .Some(token) = std.sys.Env.var_non_empty("BUILDYARD_TOKEN") else { fail Stop { code: 2, text: "set BUILDYARD_TOKEN to a token from the page Runners of the server" } }
     if !yard.runner.is_safe(o.server) { fail Stop { code: 2, text: "--server must begin with https://, because the token is sent to it" } }
     let name = if o.name != "" { o.name.clone() } else { std.sys.Env.hostname() ?? "runner" }

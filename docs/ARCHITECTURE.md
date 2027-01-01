@@ -136,7 +136,7 @@ Events (`problem.opened`, `approval.requested`, `build.finished`) go over SSE an
 
 ## Server
 
-- One process with `bl.server.serve_live_on`. One handler runs at a time, so handlers are short and make no outgoing calls.
+- One process with `bl.server.serve_later_on`. One handler runs at a time, so handlers are short and make no outgoing calls.
 - Housekeeping runs with a request, at most every 5 s: expired leases, old sessions and log files. Runners ask often enough for that, and no second thread writes to the database.
 - `advance(jobs, depends, cancel) -> changes` and `claimable(queued, running, limit, busy_environments)` are pure functions. The server and `buildyard run` use the same ones.
 - `bl.jobs` is not used for CI jobs: it runs handlers in its own process and retries after a crash.
@@ -168,11 +168,17 @@ Final states never change. A job is claimed at most once and never runs again by
 
 Bearer token with scope `runner:<queue>`. Job routes also need `x-lease`.
 
-1. The runner claims right after each job, and every second when it has none. A wake-up by SSE can replace this when there are many runners.
+1. The runner claims right after each job. An empty answer has the number `x-rung`, and the runner then asks `GET /api/runner/wait?rung=N`. The server holds this request and answers when a queue of the runner gets work, after 10 s at the latest, and at once if the number is old. The answer never has a job, so a runner that is gone holds none; the runner claims again. With an older server, which sends no number, it claims every second.
 2. `POST /api/runner/claim {claim, name, queue, isolation, systems, host}`: 204, or a job. A job goes only to a runner that lists its system, and a host step only to one that allows it. `claim` is 32 random bytes made by the runner and stored as SHA-256. Repeating it returns the same job.
 3. `PUT .../jobs/{id}/log?at=N&lines=&raw=` with gzip chunks of whole lines. `at` counts stored, compressed bytes. A retry sends the same bytes: an offset already stored is a 200, a gap a 409. `POST .../beat` every 10 s. Both renew the lease of 60 s and answer `{cancel}`.
 4. `POST .../plan {commit, message, author, file}`, only for `plan`. Without a commit in the build, the runner resolves the head of the branch; the server stores it once and all later jobs use it. Outputs are one tar.gz for each job, at most 50 MiB, and go up and down in parts of at most 512 KiB, by offset.
 5. `POST .../finish` with the result, the cause in words from `yard.core`, the times, the failed command, and the number of the log line that looks like an error.
+
+6. `POST /api/runner/bye {name}` when the runner was stopped: it is offline at once.
+
+Requests share connections, which stay open for 20 s without use.
+
+**Stop.** At SIGTERM or SIGINT, the runner takes no new job. It ends the step (TERM, 10 s, KILL), reports the job as failed because the runner was stopped, says goodbye and exits. A second signal kills the step at once. Only the mirrors stay in its folder. A runner that was killed leaves its job folder with the lease in it: the next start in the same folder removes the containers of that job, reports `runner_lost` and removes the folder. Without a next start, the lease runs out after 60 s. A lock keeps a second runner out of the same folder.
 
 Each write is guarded by the lease and by `state = 'running'`. A 409 tells the runner to end the step.
 
@@ -236,7 +242,7 @@ cache: [blood, node_modules, ~/.cache/tool]
 - If two builds want the same cache, the second uses a temporary copy of the one of the default branch, or none while that is in use.
 - Unused for 7 days, or above 10 GiB in total: deleted, oldest first.
 
-Also kept on the runner: images, and a bare mirror of each repository. Files get the time of their last commit, because `cargo` and `make` compare times.
+Also kept on the runner: images, a bare mirror of each repository until no job used it for 14 days, and the code of the last commit, which the next steps of the build use again. Steps with an environment get a new checkout. Files get the time of their last commit, because `cargo` and `make` compare times.
 
 ## Speed
 
@@ -244,7 +250,7 @@ Order of expected gain, to be measured:
 
 1. Caches (measured: 2.7 to 3.3 times faster) and steps that run at the same time.
 2. Bare mirror and images pulled before they are needed.
-3. Wake-up over SSE instead of polling.
+3. Waiting runners hear of work at once, and one checkout serves all steps of a build (built).
 4. Next: skip a step whose inputs did not change. The step names them (`inputs: [src, blood.lock]`), and the result of the same inputs, commands and image is used again.
 5. Later: the Docker API over its Unix socket from Blood, instead of starting the `docker` command.
 

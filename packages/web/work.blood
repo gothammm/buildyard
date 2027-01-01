@@ -128,6 +128,12 @@ priv fn deployment(b: Build, j: Job, who: str, now_is: str) -> Act needs { sql.D
     Act { who: who.clone(), via: if who == "server" { "server" } else { "runner" }, action: "deploy.${now_is.split(":")[0]}", pipeline: pipeline_of(b.pipeline_id)?.slug, what: "Step ${j.step} in ${j.environment} $now_is, build #${b.number}, commit ${b.commit_sha}" }
 }
 
+/// The runner was stopped, so it does not count as online any more.
+pub fn bye(t: Token, name: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let _ = change("UPDATE runners SET seen_ms = min(seen_ms, ?) WHERE queue = ? AND name = ?", [sql.int(now_ms() - LEASE_MS), sql.text(t.queue), sql.text(name)])?
+    let _ = bl.Live.send("all", "state", "{}")
+}
+
 /// Why a queued step must not start after all. Everything that was checked before is checked again here, the last place before it runs.
 priv fn refusal(b: Build, j: Job, key: str) -> Option<yard.core.Cause> needs { sql.Db, bl.Log } fails { bl.Fail } {
     let step = steps_of(b)[j.place.to_u64()].clone()

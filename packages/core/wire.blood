@@ -16,6 +16,10 @@ pub struct ClaimAsk {
     pub environments: bool = false
 }
 
+/// A runner that was stopped.
+@derive(std.Json)
+pub struct Bye { pub name: str }
+
 @derive(std.Json)
 pub struct Pair { pub name: str, pub value: str }
 

@@ -1,0 +1,50 @@
+/// Tells waiting runners that there may be work, so that they need not ask all the time. It never gives them a job: a runner that is
+/// gone would hold it.
+namespace yard.web
+
+/// Shorter than the 60 seconds after which a runner counts as offline, and housekeeping needs requests.
+priv const PATIENCE_MS: u64 = 10_000
+
+priv struct Bell {
+    /// Goes up each time it rings. A claim gives the number, so nothing is missed between that and the wait.
+    rung: i64
+    waiting: Vec<Waiter> = []
+}
+
+/// A promised answer.
+priv struct Waiter { id: str, queue: str, until: i64 }
+
+priv fn new_bell() -> std.sync.Mutex<Bell> needs { std.sys.Clock } { std.sync.Mutex.new(Bell { rung: now_ms() }) }
+
+/// Answers when there is something to claim, or after a while. The answer itself says nothing.
+priv fn wait(bell: std.sync.Mutex<Bell>, t: Token, seen: i64) -> bl.Resp needs { bl.Later, std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Mutex.with(bell) { mut b =>
+        if b.rung != seen { return bl.Resp.empty(204) }
+        let id = bl.Later.promise("", PATIENCE_MS) catch { _ => return bl.Resp.empty(204) }
+        b.waiting.retain { w => w.until > now }
+        b.waiting.push(Waiter { id: id.clone(), queue: t.queue.clone(), until: now + PATIENCE_MS.to_i64() })
+        bl.Resp.later(id, "application/json")
+    }
+}
+
+/// Wakes the runners of the queues that have work.
+priv fn ring(bell: std.sync.Mutex<Bell>) needs { sql.Db, bl.Log, bl.Later } fails { bl.Fail } {
+    let queues = [q.queue.clone() for q in rows_of<Queued>("SELECT DISTINCT queue FROM jobs WHERE state = 'queued'", [])?]
+    if queues.is_empty() { return }
+    std.sync.Mutex.with(bell) { mut b =>
+        b.rung += 1
+        for w in b.waiting { if queues.contains(w.queue) { let _ = bl.Later.keep(w.id, "") } }
+        b.waiting.retain { w => !queues.contains(w.queue) }
+    }
+}
+
+@derive(sql.Row)
+priv struct Queued { queue: str }
+
+/// Whether a request can make a job ready. Logs and signs of life come often and never do, and a claim that rang would wake the others for nothing.
+priv fn can_ring(req: bl.Req) -> bool {
+    if req.method == "GET" || req.path == "/api/runner/claim" { return false }
+    for s in ["/beat", "/log", "/outputs"] { if req.path.starts_with("/api/runner/") && req.path.ends_with(s) { return false } }
+    true
+}

@@ -1,6 +1,6 @@
 namespace yard.web
 
-priv bundle World = { std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Test, bl.Log.Off, bl.Live.Off, std.sys.Fs.Empty }
+priv bundle World = { std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Test, bl.Log.Off, bl.Live.Off, bl.Later.Memory, std.sys.Fs.Empty }
 
 priv const HOST: str = "localhost:8190"
 priv const KEY: str = "correct horse battery"
@@ -116,6 +116,45 @@ test "only the runner with the lease can change a job" {
         assert beat(one.job, key, std.text.repeat("b", 64)) == 200
         assert beat(one.job, key, std.text.repeat("c", 64)) == 409
         assert states(b)? == "passed running waiting queued"
+    }
+}
+
+/// A request of the runner with this token.
+priv fn by_runner(move req: bl.Req, key: str) -> bl.Resp needs { bl.Web } { bl.Web.respond((move req).with_header("host", HOST).with_header("authorization", "Bearer $key")) }
+
+/// What a runner hears that has nothing to claim.
+priv fn nothing_for(key: str, c: str) -> str needs { bl.Web } { by_runner(bl.Req.post("/api/runner/claim", std.json.encode(ask(c))), key).header("x-rung") ?? "" }
+
+test "a runner that waits hears of work, also of work that came before it waited, and only for its queue" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (_, _) = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        let key = add_token("one", "default", "ada", "page")?
+        let other = add_token("two", "other", "ada", "page")?
+        let page = log_in("ada", KEY, "")?
+        let token = bl.csrf_token(bl.Session { id: page.clone(), data: "" })
+        let n = nothing_for(key, "b")
+        let id = by_runner(bl.Req.get("/api/runner/wait?rung=$n"), key).later
+        let id2 = by_runner(bl.Req.get("/api/runner/wait?rung=$n"), other).later
+        assert n != "" && id != "" && bl.Later.collect(id) == .Wait
+        assert post("/p/blood-rush/start", "branch=main&csrf_token=$token", page).status == 303
+        assert bl.Later.collect(id) == .Piece { text: "", last: true } && bl.Later.collect(id2) == .Wait
+        // It rang since the claim, so there is no wait.
+        assert by_runner(bl.Req.get("/api/runner/wait?rung=$n"), key).status == 204
+        assert by_runner(bl.Req.get("/api/runner/wait?rung=$n"), "x").status == 401 && by_runner(bl.Req.post("/api/runner/bye", "{\"name\":\"runner-b\"}"), "x").status == 401
+    }
+}
+
+test "a runner that says goodbye is offline at once, and only one of the same queue" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (_, _) = ready()?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3_600 * 1_000_000_000 })
+        let key = add_token("one", "default", "ada", "page")?
+        let other = add_token("two", "other", "ada", "page")?
+        let _ = nothing_for(key, "b")
+        let online = "SELECT count(*) AS n FROM runners WHERE name = 'runner-b' AND seen_ms > ${now_ms() - 60_000}"
+        assert by_runner(bl.Req.post("/api/runner/bye", "{\"name\":\"runner-b\"}"), other).status == 204 && count(online, [])? == 1
+        assert by_runner(bl.Req.post("/api/runner/bye", "{\"name\":\"runner-b\"}"), key).status == 204 && count(online, [])? == 0
     }
 }
 

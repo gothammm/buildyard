@@ -14,19 +14,28 @@ pub struct Options {
     pub version: str
 }
 
-pub bundle Uses = { Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+priv bundle Uses = { Net, Stop, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
 
 priv fn say(o: Options, text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${o.name}: $text") }
 
-/// Runs until it is stopped. Without a job, a signal ends the program at once.
-pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
+/// Runs until it is stopped. Then it ends its job, tells the server, and leaves only the mirrors.
+pub fn work(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { Signaled, tls.Unaudited, http.DnsLookup, http.Client.Reactor(connections(o.link)) } { working(o)? }
+}
+
+priv fn working(o: Options) needs { Uses } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${o.home}/repositories")?
+    let home = std.sys.Fs.open("${o.home}/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move home)
+    if !alone(o, home) { return }
+    clear(o)
+    let cleared = std.sys.Clock.now()
     let (docker, blocked) = look(o)
     let looked = std.sys.Clock.now()
     say(o, "ready, ${match docker { .Some(d) => if d.0 == .DockerGvisor { "steps run in gVisor" } else { "steps run in Docker without gVisor" }, .None => "no steps can run without Docker" }}${if blocked.is_some() { ", without private addresses" } else { "" }}")
     let quiet = false
     let claim = new_claim()
-    loop {
+    while Stop.times() == 0 {
         if docker.is_none() && std.sys.Clock.now() - looked > 30 * SECOND {
             let again = look(o)
             docker = again.0.clone()
@@ -36,22 +45,76 @@ pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
         let system = match docker { .Some(d) => d.1.replace("aarch64", "arm64").replace("x86_64", "amd64"), .None => "" }
         let isolation = match docker { .Some(d) => if d.0 == .DockerGvisor { "gvisor" } else { "container" }, .None => "none" }
         match post(o.link, "/api/runner/claim", "", yard.core.ClaimAsk { claim: claim.clone(), name: o.name.clone(), isolation, system, host: o.allow_host, version: o.version.clone(), environments: true }) {
-            .Said { status, body } => {
-                if status == 401 { say(o, "the server does not know this token"); pause(30_000); continue }
+            .Said { status, body, rung } => {
+                if status == 401 { say(o, "the server does not know this token"); Stop.rest(30_000); continue }
                 if quiet && status < 300 { quiet = false; say(o, "connected again") }
                 if status == 200 {
                     if (try std.json.decode<yard.core.ClaimAnswer>(std.sys.decode_utf8_lossy(body))) is .Ok(w) {
                         say(o, "${w.project} #${w.number}, job ${w.job}")
-                        let stop = one(o, w, claim, match docker { .Some(d) => .Some(d.0), .None => .None }, blocked)
+                        one(o, w, claim, match docker { .Some(d) => .Some(d.0), .None => .None }, blocked)
                         claim = new_claim()
-                        if stop { return }
                         continue
                     }
                 }
+                if std.sys.Clock.now() - cleared > DAY { forget_mirrors(o); cleared = std.sys.Clock.now() }
+                // Older servers have no number.
+                if rung != "" && heard(o.link, rung) { continue }
             }
             .Silence { why } => if !quiet { quiet = true; say(o, "no answer from ${o.link.server}: $why") }
         }
-        pause(1_000)
+        Stop.rest(1_000)
+    }
+    goodbye(o)
+}
+
+priv fn goodbye(o: Options) needs { Uses } {
+    let _ = post(o.link, "/api/runner/bye", "", yard.core.Bye { name: o.name.clone() }, SHORT)
+    std.sys.Fs.remove_tree("${o.home}/code") ?? ()
+    say(o, "stopped")
+}
+
+/// Two runners in one folder would remove each other's jobs. The system opens the lock when a runner ends, in whatever way.
+priv fn alone(o: Options, home: std.os.Fd) -> bool needs { Uses } {
+    let said = false
+    while Stop.times() == 0 {
+        if (try std.sys.Fs.lock(home, .ExclusiveNonBlocking)) is .Ok(_) { return true }
+        if !said { said = true; say(o, "another runner uses ${o.home}, waiting for it to end") }
+        Stop.rest(500)
+    }
+    false
+}
+
+/// Removes what a runner left here that ended without a goodbye, with its containers, and tells the server that its job is over.
+priv fn clear(o: Options) needs { Uses } {
+    for e in std.sys.Fs.list(o.home) ?? [] {
+        let job = std.num.parse_i64(std.text.strip_prefix(e.name, "job-") ?? "") ?? continue
+        let folder = "${o.home}/${e.name}"
+        let lease = std.sys.Fs.read_text("$folder/lease") ?? ""
+        if yard.core.is_hex(lease, 64) {
+            let left = yard.run.output_of("docker", ["ps", "--all", "--quiet", "--filter", "name=^/?buildyard-$job-${lease[0..6]}-"], "") ?? ""
+            for id in left.lines() { let _ = yard.run.output_of("docker", ["rm", "--force", "--volumes", id.clone()], "") ?? "" }
+            let _ = post(o.link, "/api/runner/jobs/$job/finish", lease, yard.core.Finished.failed(.RunnerLost))
+            say(o, "job $job was left from before and is over now")
+        }
+        std.sys.Fs.remove_tree(folder) ?? ()
+    }
+    std.sys.Fs.remove_tree("${o.home}/code") ?? ()
+    forget_mirrors(o)
+}
+
+priv const DAY: u64 = 86_400 * SECOND
+/// In a mirror, its time says when a job used it last.
+priv const USED: str = "buildyard-used"
+
+/// Removes the mirrors that no job used for 14 days.
+priv fn forget_mirrors(o: Options) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list("${o.home}/repositories") ?? [] {
+        let mirror = "${o.home}/repositories/${e.name}"
+        match try std.sys.Fs.lstat("$mirror/$USED") {
+            .Ok(s) => if now - s.modified.ns > 14 * DAY.to_i64() { std.sys.Fs.remove_tree(mirror) ?? () }
+            .Err(_) => std.sys.Fs.write("$mirror/$USED", []) ?? ()
+        }
     }
 }
 
@@ -70,30 +133,36 @@ priv fn look(o: Options) -> (Option<(yard.run.Runtime, str)>, Option<Vec<str>>) 
 
 priv fn new_claim() -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(32) ?? []) }
 
-/// Does one job and reports its end. `true` if the runner itself was asked to stop.
-priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) -> bool needs { Uses } {
+/// Does one job and reports its end.
+priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) needs { Uses } {
     let folder = "${o.home}/job-${w.job}"
     std.sys.Fs.remove_tree(folder) ?? ()
-    let (end, stop) = provide { ToServer(o.link, w.job, lease) } {
-        let r = if w.kind == "plan" { plan(o, w, lease, folder) } else { command(o, w, lease, folder, runtime, blocked) }
-        let (out, kept) = Report.close()
+    // For the next start, if this one ends without a goodbye.
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/lease"), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, lease)?
+    } catch { x => say(o, "${x.path}: ${std.sys.IoKind.message(x.kind)}") }
+    let end = provide { ToServer(o.link, w.job, lease), UntilStopped } {
+        let r = if w.kind == "plan" { ended_or(plan(o, w, lease, folder)) } else { command(o, w, lease, folder, runtime, blocked) }
+        let (out, kept) = Report.close(Stop.times() > 0)
         // Lines after the gap moved up.
-        if r.0.error_line > kept { r.0.error_line = std.num.max(r.0.error_line - out + if out > 0 { 1 } else { 0 }, 0) }
-        if Report.ended() == .Lost { r.0 = yard.core.Finished.failed(.ServerUnreachable) }
+        if r.error_line > kept { r.error_line = std.num.max(r.error_line - out + if out > 0 { 1 } else { 0 }, 0) }
+        if Report.ended() == .Lost { r = yard.core.Finished.failed(.ServerUnreachable) }
         r
     }
-    let until = std.sys.Clock.now() + 50 * SECOND
+    let over = std.sys.Clock.now()
     loop {
         match post(o.link, "/api/runner/jobs/${w.job}/finish", lease, end) {
             .Said { status, .. } => if status < 500 { break }
             .Silence { .. } => {}
         }
-        if std.sys.Clock.now() > until { break }
-        pause(1_000)
+        if Stop.times() > 1 || std.sys.Clock.now() - over > (if Stop.times() == 0 { 50 } else { 5 }) * SECOND { break }
+        pause(500)
     }
     say(o, "${w.project} #${w.number}, job ${w.job}: ${end.result}${if end.code == "" { "" } else { " (${end.code})" }}")
     std.sys.Fs.remove_tree(folder) ?? ()
-    stop
 }
 
 priv struct Ran { ok: bool, text: str }
@@ -113,10 +182,9 @@ priv fn watched(program: str, args: [str], folder: str, minutes: u64) -> Ran nee
         std.sys.Fs.write(said, [])?
         let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: said.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
         loop (c = move c) {
-            let seen = c.try_wait() catch { _ => { std.sys.IoChild.abort(move c); break false } }
+            let seen = c.wait_within(100_000_000) catch { _ => { std.sys.IoChild.abort(move c); break false } }
             if seen is .Some(x) { let _ = std.sys.IoChild.wait(move c) ?? .Unknown; break x is .Code { code } && code == 0 }
             if !yard.run.View.goes_on() || std.sys.Clock.now() - begun > minutes * 60 * SECOND { std.sys.IoChild.abort(move c); break false }
-            pause(20)
             continue(move c)
         }
     }
@@ -129,13 +197,18 @@ priv fn reason(r: Ran) -> str {
     if lines.is_empty() { "Git did not finish in time" } else { yard.run.printable(std.bytes.of_str(lines[lines.len() - 1])) }
 }
 
-/// Brings the mirror of the repository up to date and gives its folder.
-priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str, fresh: bool = false) -> Result<str, yard.core.Cause> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, yard.run.View } {
+/// The folder for the mirror of the repository, after a check of everything that Git gets to see.
+priv fn mirror_of(o: Options, w: yard.core.ClaimAnswer) -> Result<str, yard.core.Cause> {
     let good = w.repo.starts_with("https://") || w.repo.starts_with("ssh://") || w.repo.starts_with("git@") || (o.local && w.repo.starts_with("/"))
     if !good { return .Err(.CloneFailed { said: "this runner does not clone from this address" }) }
     // Git would take some other texts for options, and run programs that they name.
     if !yard.core.is_branch(w.branch) || !(w.commit == "" || yard.core.is_commit(w.commit)) { return .Err(.CloneFailed { said: "the branch or the commit is not valid" }) }
-    let to = "${o.home}/repositories/${yard.run.short_hash(w.repo)}.git"
+    .Ok("${o.home}/repositories/${yard.run.short_hash(w.repo)}.git")
+}
+
+/// Brings the mirror of the repository up to date and gives its folder.
+priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str, fresh: bool = false) -> Result<str, yard.core.Cause> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, yard.run.View } {
+    let to = match mirror_of(o, w) { .Ok(d) => d.clone(), .Err(c) => return .Err(c.clone()) }
     // A commit that is there already needs no connection, unless it matters which branches have it now.
     if !fresh && w.commit != "" && watched("git", ["--git-dir", to.clone(), "cat-file", "-e", "${w.commit}^{commit}"], folder, 1).ok { return .Ok(to) }
     if !(std.sys.Fs.exists("$to/HEAD") ?? false) {
@@ -146,34 +219,41 @@ priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str, fresh: bool = 
         let r = watched("git", ["--git-dir", to.clone(), "fetch", "--quiet", "--prune", "origin"], folder, 5)
         if !r.ok { return .Err(.CloneFailed { said: reason(r) }) }
     }
+    std.sys.Fs.write("$to/$USED", []) ?? ()
     .Ok(to)
 }
 
 /// Believes only Git about what runs here: the pipeline file must be the one in the commit, and for an environment the commit must be in the
 /// branch. So nobody who only has the token of another runner, or the server alone, can bring a command of their own to the secrets.
-priv fn verified(o: Options, w: yard.core.ClaimAnswer, folder: str, step: yard.core.Step) -> Option<yard.core.Cause> needs { Uses, yard.run.View } {
-    if (step.environment.clone() ?? "") != w.environment { return .Some(.EnvironmentDenied { said: "The server did not send the environment that the step names." }) }
-    if !yard.core.is_commit(w.commit) { return .Some(.CloneFailed { said: "the commit is not valid" }) }
-    let git = match mirror(o, w, folder, w.environment != "") { .Ok(g) => g.clone(), .Err(c) => return .Some(c.clone()) }
-    let file = watched("git", ["--git-dir", git.clone(), "show", "${w.commit}:${w.path}"], folder, 1)
-    if !file.ok || file.text != w.definition { return .Some(.DefinitionChanged { commit: w.commit.clone() }) }
-    if w.environment == "" { return .None }
-    if !watched("git", ["--git-dir", git, "merge-base", "--is-ancestor", w.commit.clone(), "refs/heads/${w.branch}"], folder, 1).ok { return .Some(.EnvironmentDenied { said: "The commit ${w.commit} is not in the branch ${w.branch}." }) }
-    .None
+priv fn verified(o: Options, w: yard.core.ClaimAnswer, folder: str, step: yard.core.Step) -> Result<str, yard.core.Cause> needs { Uses, yard.run.View } {
+    if (step.environment.clone() ?? "") != w.environment { return .Err(.EnvironmentDenied { said: "The server did not send the environment that the step names." }) }
+    if !yard.core.is_commit(w.commit) { return .Err(.CloneFailed { said: "the commit is not valid" }) }
+    let git = match mirror_of(o, w) { .Ok(d) => d.clone(), .Err(c) => return .Err(c.clone()) }
+    let show = ["--git-dir", git.clone(), "show", "${w.commit}:${w.path}"]
+    // Mostly the commit is there already. For an environment, it matters which branches have it now.
+    let file = if w.environment == "" { watched("git", show, folder, 1) } else { Ran { ok: false, text: "" } }
+    if !file.ok {
+        if mirror(o, w, folder, w.environment != "") is .Err(c) { return .Err(c.clone()) }
+        file = watched("git", show, folder, 1)
+    }
+    if !file.ok || file.text != w.definition { return .Err(.DefinitionChanged { commit: w.commit.clone() }) }
+    if w.environment == "" { return .Ok(git) }
+    if !watched("git", ["--git-dir", git.clone(), "merge-base", "--is-ancestor", w.commit.clone(), "refs/heads/${w.branch}"], folder, 1).ok { return .Err(.EnvironmentDenied { said: "The commit ${w.commit} is not in the branch ${w.branch}." }) }
+    .Ok(git)
 }
 
 /// Finds the commit and reads the pipeline file at it.
-priv fn plan(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
+priv fn plan(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> yard.core.Finished needs { Uses, yard.run.View, Report } {
     Report.line("Repository ${w.repo}")
-    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return (yard.core.Finished.failed(c), false) }
+    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return yard.core.Finished.failed(c) }
     let which = if w.commit == "" { "refs/heads/${w.branch}" } else { w.commit.clone() }
     let about = watched("git", ["--git-dir", git.clone(), "log", "-1", "--format=%H%n%an%n%s", which, "--"], folder, 1)
     let lines = about.text.lines()
-    if !about.ok || lines.len() < 2 { return (yard.core.Finished.failed(.CloneFailed { said: if w.commit == "" { "there is no branch ${w.branch}" } else { "the commit ${w.commit} does not exist" } }), false) }
+    if !about.ok || lines.len() < 2 { return yard.core.Finished.failed(.CloneFailed { said: if w.commit == "" { "there is no branch ${w.branch}" } else { "the commit ${w.commit} does not exist" } }) }
     let commit = lines[0].clone()
     Report.line("Commit $commit of ${w.branch}")
     let file = watched("git", ["--git-dir", git, "show", "$commit:${w.path}"], folder, 1)
-    if !file.ok { return (yard.core.Finished.failed(.ConfigMissing { path: w.path.clone() }), false) }
+    if !file.ok { return yard.core.Finished.failed(.ConfigMissing { path: w.path.clone() }) }
     Report.line("Pipeline file ${w.path}, ${file.text.len()} bytes")
     let _ = Report.close()
     // A longer name or message would only be cut by the server.
@@ -181,30 +261,41 @@ priv fn plan(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> (
     for _ in 0..10 {
         match post(o.link, "/api/runner/jobs/${w.job}/plan", lease, p) {
             // The server has ended the job, and `finish` changes nothing any more.
-            .Said { status, .. } => if status < 500 { return (if status == 200 { yard.core.Finished { result: "passed" } } else { yard.core.Finished.failed(.RunnerError { said: "The server refused the pipeline file with status $status." }) }, false) }
+            .Said { status, .. } => if status < 500 { return if status == 200 { yard.core.Finished { result: "passed" } } else { yard.core.Finished.failed(.RunnerError { said: "The server refused the pipeline file with status $status." }) } }
             .Silence { .. } => {}
         }
         pause(1_000)
     }
-    (yard.core.Finished.failed(.ServerUnreachable), false)
+    yard.core.Finished.failed(.ServerUnreachable)
 }
 
 priv fn cut(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most]) } }
 
-/// The code at the commit, as a repository of its own without credentials, and what earlier steps made, each in a folder of its own:
-/// unpacked over the code, a symbolic link in it could lead out of the folder.
-priv fn checkout(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, code: str) -> Result<Vec<str>, yard.core.Cause> needs { Uses, yard.run.View } {
-    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return .Err(c.clone()) }
+/// The code at the commit, as a repository of its own without credentials. Nothing changes it, so the next steps of the build use it
+/// again. It is the only one that is kept, and a step with an environment gets a new one.
+priv fn code_of(o: Options, w: yard.core.ClaimAnswer, git: str, folder: str) -> Result<str, yard.core.Cause> needs { Uses, yard.run.View } {
+    let keep = "${o.home}/code"
+    let kept = "$keep/${std.enc.hex_32(std.crypto.sha256("${w.repo}\n${w.branch}\n${w.commit}"))}"
+    if w.environment == "" && (std.sys.Fs.exists(kept) ?? false) { return .Ok(kept) }
+    let code = "$folder/code"
     let commands: Vec<Vec<str>> = [
-        ["--git-dir", git.clone(), "config", "uploadpack.allowAnySHA1InWant", "true"]
         ["init", "--quiet", code.clone()]
-        ["-C", code.clone(), "fetch", "--quiet", "--depth", "50", "file://$git", w.commit.clone()]
+        ["-C", code.clone(), "fetch", "--quiet", "--depth", "50", "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", "file://$git", w.commit.clone()]
         ["-C", code.clone(), "checkout", "--quiet", "-B", w.branch.clone(), w.commit.clone()]
     ]
     for args in commands {
         let r = watched("git", args, folder, 5)
         if !r.ok { return .Err(.CloneFailed { said: reason(r) }) }
     }
+    if w.environment != "" { return .Ok(code) }
+    std.sys.Fs.remove_tree(keep) ?? ()
+    // It gets its name only when it is complete.
+    try { std.sys.Fs.make_dir_all(keep)?; std.sys.Fs.rename(code, kept)? } catch { _ => return .Ok(code) }
+    .Ok(kept)
+}
+
+/// What earlier steps made, each in a folder of its own: unpacked over the code, a symbolic link in it could lead out of the folder.
+priv fn inputs_of(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> Result<Vec<str>, yard.core.Cause> needs { Uses, yard.run.View } {
     let inputs: Vec<str> = []
     for from in w.needs {
         let to = "$folder/inputs/$from"
@@ -241,14 +332,14 @@ priv fn fetch(o: Options, w: yard.core.ClaimAnswer, lease: str, from: i64, file:
     std.sys.Fs.write(file, all) catch { x => fail .RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" } }
 }
 
-priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
+priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, runtime: Option<yard.run.Runtime>, blocked: Option<Vec<str>>) -> yard.core.Finished needs { Uses, yard.run.View, Report } {
     let begun = std.sys.Clock.now()
     let parsed = try yard.core.parse(w.definition)
-    let .Ok(all) = parsed else { return (yard.core.Finished.failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }), false) }
-    if w.place < 0 || w.place.to_u64() >= all.steps.len() { return (yard.core.Finished.failed(.RunnerError { said: "The step does not exist in the pipeline file." }), false) }
-    if verified(o, w, folder, all.steps[w.place.to_u64()]) is .Some(c) { return (ended_or(yard.core.Finished.failed(c)), false) }
-    let code = "$folder/code"
-    let inputs = match checkout(o, w, lease, folder, code) { .Ok(all) => all.clone(), .Err(c) => return (ended_or(yard.core.Finished.failed(c)), false) }
+    let .Ok(all) = parsed else { return yard.core.Finished.failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }) }
+    if w.place < 0 || w.place.to_u64() >= all.steps.len() { return yard.core.Finished.failed(.RunnerError { said: "The step does not exist in the pipeline file." }) }
+    let git = match verified(o, w, folder, all.steps[w.place.to_u64()]) { .Ok(g) => g.clone(), .Err(c) => return ended_or(yard.core.Finished.failed(c)) }
+    let code = match code_of(o, w, git, folder) { .Ok(c) => c.clone(), .Err(c) => return ended_or(yard.core.Finished.failed(c)) }
+    let inputs = match inputs_of(o, w, lease, folder) { .Ok(all) => all.clone(), .Err(c) => return ended_or(yard.core.Finished.failed(c)) }
     // It is the only step here, and what it waits for is there.
     let step = all.steps[w.place.to_u64()].clone()
     step.depends_on = []
@@ -261,7 +352,7 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     std.sys.Fs.make_dir_all(locks) ?? ()
     // Another step could have left something in a cache, so a step with secrets starts without.
     let cached = w.environment == ""
-    let lock = std.sys.Fs.open("$locks/$project-${step.key}", .ReadWriteCreate) catch { x => return (yard.core.Finished.failed(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }), false) }
+    let lock = std.sys.Fs.open("$locks/$project-${step.key}", .ReadWriteCreate) catch { x => return yard.core.Finished.failed(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }) }
     defer std.sys.Fs.close_quiet(move lock)
     // Another build is using the cache, so this one goes without.
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => cached = false }
@@ -272,7 +363,7 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     let prepared = (std.sys.Clock.now() - begun) / 1_000_000
     let states: Vec<yard.core.State> = [.Waiting]
     let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [(w.environment.clone(), secrets)], inputs, blocked: blocked.clone() }, mut states)
-    let .Ok(reports) = made else { return (yard.core.Finished.failed(.RunnerError { said: "The runner could not start the step." }), false) }
+    let .Ok(reports) = made else { return yard.core.Finished.failed(.RunnerError { said: "The runner could not start the step." }) }
     let r = reports[0].clone()
     let out = yard.core.Finished { result: "passed", prepare_ms: (prepared + r.prepare_ms).to_i64(), run_ms: r.run_ms.to_i64() }
     if r.cause is .Some(c) {
@@ -283,20 +374,26 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
         out.advice = f.advice.clone()
         out.command = r.command.clone() ?? ""
         out.error_line = match r.error_line { .Some(l) => l.0.to_i64(), .None => 0 }
-        return (ended_or(out), false)
+        return canceled_or(out)
     }
     if r.state != .Passed {
         let asked = Report.ended() == .Canceled
-        if asked { out.result = "canceled"; return (out, false) }
+        if asked { out.result = "canceled"; return out }
         let f = yard.core.Finished.failed(.RunnerError { said: "The runner was stopped while the step was running." })
-        return (yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..f }, true)
+        return yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..f }
     }
-    if got_outputs { if send_outputs(o, w, lease, folder, key) is .Some(c) { return (yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..yard.core.Finished.failed(c) }, false) } }
-    (out, false)
+    if got_outputs { if send_outputs(o, w, lease, folder, key) is .Some(c) { return yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..ended_or(yard.core.Finished.failed(c)) } } }
+    out
 }
 
 /// What failed because the build was canceled is not a failure.
-priv fn ended_or(move f: yard.core.Finished) -> yard.core.Finished needs { Report } { if Report.ended() == .Canceled { yard.core.Finished { result: "canceled" } } else { f } }
+priv fn canceled_or(move f: yard.core.Finished) -> yard.core.Finished needs { Report } { if Report.ended() == .Canceled { yard.core.Finished { result: "canceled" } } else { f } }
+
+/// The same for work of the runner itself, which also ends when the runner is stopped.
+priv fn ended_or(move f: yard.core.Finished) -> yard.core.Finished needs { Report, Stop } {
+    if f.result == "failed" && Stop.times() > 0 && Report.ended() == .None { return yard.core.Finished.failed(.RunnerError { said: "The runner was stopped before the step was done." }) }
+    canceled_or(f)
+}
 
 priv const PART: u64 = 524_288
 
