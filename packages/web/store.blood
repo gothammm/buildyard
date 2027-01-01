@@ -38,13 +38,6 @@ pub fn slug_of(name: str) -> str {
     out
 }
 
-/// Whether Git would take it for a branch and for nothing else, such as an option.
-pub fn is_branch(s: str) -> bool {
-    if s == "" || s.len() > 200 || s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s.contains("..") || s.contains("//") || s.contains("@{") { return false }
-    for b in std.bytes.of_str(s) { if b <= 32 || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false } }
-    true
-}
-
 /// `local` also allows a folder of this computer, for a server that only this computer uses.
 pub fn is_repo(s: str, local: bool) -> bool {
     for b in std.bytes.of_str(s) { if b <= 32 || b == 127 { return false } }
@@ -59,7 +52,7 @@ pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str) -> Pi
     let slug = slug_of(name)
     if slug == "" || name.len() > 60 { fail bl.invalid("name", "must have 1 to 60 characters, with a letter or digit") }
     if slug == "new" || pipeline(slug)?.is_some() { fail bl.invalid("name", "is in use") }
-    if !is_branch(default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
+    if !yard.core.is_branch(default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
     let _ = change("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(secret()?), sql.int(now_ms())])?
     let .Some(p) = pipeline(slug)? else { fail bl.Fail.Internal }
     p

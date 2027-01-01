@@ -2,14 +2,14 @@
 
 <p align="center">Self-hosted CI/CD. Every step in a sandbox, every pipeline in view.</p>
 
-<p align="center"><b>Alpha</b> · <a href="#use">Use</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
+<p align="center"><b>Alpha</b> · <a href="https://gothammm.github.io/buildyard/">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/build-dark.png">
   <img alt="A build in Buildyard: six steps joined by pipes, all passed, with the log of one step below" src="docs/images/build-light.png">
 </picture>
 
-Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood). It runs a pipeline on your machine with one command, or serves your team with login, webhooks and runners on machines of your own.
+Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood). It runs a pipeline on your machine with one command, or serves your team with login, webhooks and runners on your machines.
 
 **Status: alpha.** The commands and the pipeline file can still change between versions.
 
@@ -18,23 +18,31 @@ Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood)
 - **Parallel steps with clear order.** Set `concurrency`, and each step says with `depends_on` what it waits for. The build page draws it.
 - **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
-- **Live logs of any length.** The page follows the log as it is written and draws only the lines in view.
+- **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
 - **Exact failures.** The command, its line in the pipeline file, the cause such as out of memory or a timeout, and the log line that looks like the error.
 - **Same pipeline everywhere.** `buildyard run` uses the same file, scheduler and sandboxes on your machine as the server does.
-- **Your own runners.** They connect to the server, so they need no open port. A lost runner fails its step instead of blocking the build.
+- **Runners anywhere.** They connect to the server, so they need no open port. A lost runner fails its step instead of blocking the build.
 - **Webhooks** for GitHub, Gitea and Forgejo, with signatures checked.
 - **Small to run.** One program and a SQLite file.
 - **Light and dark, desktop and phone.**
 
 Next: environments with secrets, approvals for deployments, reports and OpenTelemetry, then MCP tools with which AI agents fix failed and slow builds. On a server, steps with an environment or an approval are skipped until then.
 
+## Install
+
+For Linux on x86-64 and arm64, and macOS on Apple silicon. Steps run in Docker.
+
+```sh
+curl -fsSL https://gothammm.github.io/buildyard/install.sh | sh
+```
+
+It checks the download and puts `buildyard` into `~/.local/bin`. Run it again to update. The files are also under [Releases](https://github.com/gothammm/buildyard/releases).
+
+```sh
+buildyard local                        # the pages, a server and two runners on your machine
+```
+
 ## Use
-
-You need Docker, and [Blood](https://github.com/anomalyco/blood) 0.0.28 to build the program:
-
-```
-./build.sh                             # makes dist/buildyard
-```
 
 Describe the pipeline in your repository:
 
@@ -78,6 +86,8 @@ Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: i
 Without `concurrency`, steps run one after the other. From 2 on, every step must say what it waits for.
 
 ## Work on it
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28.
 
 ```
 blood test

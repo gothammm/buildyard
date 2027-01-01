@@ -16,6 +16,8 @@ pub struct Plan {
     pub cached: bool
     /// Variables for the steps with an environment: its name, and what is in it.
     pub environments: Vec<(str, Vec<(str, str)>)>
+    /// Folders with the outputs of steps that ran on other machines. Their files go over the code.
+    pub inputs: Vec<str> = []
 }
 
 /// What happens in a run, for whoever shows it.
@@ -45,7 +47,7 @@ pub struct Report {
 
 /// One program of the way through a step.
 @derive(Eq)
-priv enum Task { Begin, HasImage, Pull, Create, CopyCode, CopyIn { from: str }, CopyScript, Run, Inspect, FindCommand, CopyOut { path: str }, Remove }
+priv enum Task { Begin, HasImage, Pull, Create, CopyCode, CopyIn { folder: str }, CopyScript, Run, Inspect, FindCommand, CopyOut { path: str }, Remove }
 
 priv struct Job {
     step: u64
@@ -70,6 +72,7 @@ priv struct Job {
 const SECOND: u64 = 1_000_000_000
 const LAST_LINES: u64 = 200
 const MAX_LINE: u64 = 65_536
+const MAX_LOG_MIB: u64 = 1_024
 
 /// Runs the steps in `states` that wait, and says how each ended. Skipped ones stay as they are.
 pub fn run(p: yard.core.Pipeline, plan: Plan, mut states: Vec<yard.core.State>) -> Vec<Report>
@@ -159,7 +162,8 @@ priv fn begin(p: yard.core.Pipeline, plan: Plan, i: u64) -> Result<Job, yard.cor
         tasks.push(.CopyCode)
         tasks.push(.CopyScript)
     }
-    for d in step.depends_on { if p.steps[d].outputs.len() > 0 { tasks.push(.CopyIn { from: p.steps[d].key.clone() }) } }
+    for f in plan.inputs { tasks.push(.CopyIn { folder: f.clone() }) }
+    for d in step.depends_on { if p.steps[d].outputs.len() > 0 { tasks.push(.CopyIn { folder: "${plan.folder}/${p.steps[d].key}/outputs" }) } }
     tasks.push(.Run)
     let work = if step.on_host { "$folder/work" } else { "/work" }
     let control = if step.on_host { folder.clone() } else { "/buildyard" }
@@ -186,12 +190,13 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
         .Create => create_args(step, j.name, plan.project, plan.runtime ?? .Docker, mounts_of(plan, step))
         .CopyCode => if step.on_host { program = "cp"; ["-R", plan.code.clone(), "${j.folder}/work"] } else { ["cp", "--quiet", "${plan.code}/.", "${j.name}:/work"] }
         .CopyScript => ["cp", "--quiet", "${j.folder}/step.sh", "${j.name}:/buildyard/step.sh"]
-        .CopyIn { from } => if step.on_host { program = "cp"; ["-R", "${plan.folder}/$from/outputs/.", "${j.folder}/work"] } else { ["cp", "--quiet", "${plan.folder}/$from/outputs/.", "${j.name}:/work"] }
+        .CopyIn { folder } => if step.on_host { program = "cp"; ["-R", "$folder/.", "${j.folder}/work"] } else { ["cp", "--quiet", "$folder/.", "${j.name}:/work"] }
         .Run => if step.on_host { program = "/bin/sh"; ["${j.folder}/step.sh"] } else { ["start", "--attach", j.name.clone()] }
         .Inspect => ["inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Error}}", j.name.clone()]
         .FindCommand => ["cp", "--quiet", "${j.name}:/buildyard/at", "${j.folder}/at"]
         .CopyOut { path } => {
             let to = "${j.folder}/outputs/$path"
+            if has_link("${j.folder}/outputs", path)? { j.give_up(.SandboxDenied { said: "$path in outputs leads through a symbolic link." }); return next(plan, step, mut j)? }
             std.sys.Fs.make_dir_all(std.path.parent(to) ?? "${j.folder}/outputs")?
             if step.on_host { program = "cp"; ["-R", "${j.folder}/work/$path", to] } else { ["cp", "--quiet", "${j.name}:/work/$path", to] }
         }
@@ -200,7 +205,7 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
     if j.now == .Run && step.on_host {
-        let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+        let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN"]
         env.push("CI=true")
         for e in step.env { env.push("${e.0}=${e.1}") }
         cmd.env = .Some(move env)
@@ -211,6 +216,19 @@ priv fn next(plan: Plan, step: yard.core.Step, mut j: Job) -> bool needs { std.s
     if j.now == .Run { j.run_started = std.sys.Clock.now() }
     hold(mut j, std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: to, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?)
     true
+}
+
+/// Whether a step put a symbolic link where the next output goes. Docker would follow it out of the folder, to any file of this machine.
+priv fn has_link(folder: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = folder.clone()
+    for part in path.split("/") {
+        at = "$at/$part"
+        match try std.sys.Fs.lstat(at) {
+            .Ok(s) => if s.kind == .Symlink { return true }
+            .Err(e) => { if e.kind != .NotFound { fail e }; return false }
+        }
+    }
+    false
 }
 
 /// Keeps the program that runs now. There is never another one at the same time.
@@ -240,6 +258,8 @@ priv fn turn(p: yard.core.Pipeline, plan: Plan, mut j: Job) -> bool needs { std.
         show_lines(mut j, secrets, exit.is_some())?
         let minutes = step.timeout_minutes
         if exit.is_none() && j.stopped.is_none() && std.sys.Clock.now() - j.run_started > minutes * 60 * SECOND { j.cause = .Some(.Timeout { minutes }); stop(mut j, step) }
+        // The output is in a file of this machine until the step is over.
+        if exit.is_none() && j.stopped.is_none() && j.read > MAX_LOG_MIB * 1_048_576 { j.cause = .Some(.LogTooLong { limit_mib: MAX_LOG_MIB }); stop(mut j, step) }
         if exit.is_none() && j.stopped is .Some(at) && std.sys.Clock.now() - at > 20 * SECOND { kill(j, step) }
     }
     let .Some(status) = exit else { return true }

@@ -29,6 +29,7 @@ test "a log cannot control the terminal" {
     assert printable("a\x1b[2Jb\x07\x1bcd") == "abd"
     assert printable("\x1b[") == ""
     assert printable("\x1b") == ""
+    assert printable("a\u{9b}2Jb") == "a2Jb"
 }
 
 test "the file of an environment" {

@@ -56,3 +56,9 @@ pub struct Finished {
 /// The address of a build that was just started.
 @derive(std.Json)
 pub struct Started { pub url: str }
+
+/// A job that failed, with the words for its cause.
+pub fn Finished.failed(c: Cause) -> Finished {
+    let w = c.words()
+    Finished { result: "failed", code: w.code.clone(), happened: w.happened.clone(), advice: w.advice.clone() }
+}

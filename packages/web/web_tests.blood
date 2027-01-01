@@ -80,6 +80,18 @@ test "steps run in order, and never more than the limit" {
     }
 }
 
+test "a runner cannot store something that Git would take for an option" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+        let (p, t) = ready()?
+        let _ = start(p, Start { branch: "main", source: "web" })?
+        let w = got(claim(t, ask("a"))?)?
+        let j = got(job(w.job)?)?
+        let bad = yard.core.Planned { commit: "--upload-pack=touch${std.text.repeat("x", 21)}", message: "", author: "", file: FILE }
+        assert bad.commit.len() == 40
+        assert (try planned(j, bad)) is .Err(.Conflict)
+    }
+}
+
 test "a failed step skips what waits for it, and cancel ends the rest" {
     provide { World } {
         let (p, t) = ready()?
@@ -118,8 +130,8 @@ test "a webhook needs its signature and starts one build for each delivery" {
 }
 
 test "addresses and branches that Git could take for something else are refused" {
-    for s in ["-x", "a..b", "a b", "/a", "a:b", "a@{1}"] { assert !is_branch(s) }
-    assert is_branch("feature/a-1")
+    for s in ["-x", "a..b", "a b", "/a", "a:b", "a@{1}"] { assert !yard.core.is_branch(s) }
+    assert yard.core.is_branch("feature/a-1")
     for s in ["ext::sh -c id", "file:///etc", "--upload-pack=x", "http://a/b", "https://u:p@a/b"] { assert !is_repo(s, true) }
     assert is_repo("/work/a", true) && !is_repo("/work/a", false) && is_repo("git@example.com:a/b.git", false)
 }

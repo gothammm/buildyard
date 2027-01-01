@@ -59,7 +59,7 @@ priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<ya
         let (out, kept) = Report.close()
         // Lines after the gap moved up.
         if r.0.error_line > kept { r.0.error_line = std.num.max(r.0.error_line - out + if out > 0 { 1 } else { 0 }, 0) }
-        if Report.ended() == .Lost { r.0 = failed(.ServerUnreachable) }
+        if Report.ended() == .Lost { r.0 = yard.core.Finished.failed(.ServerUnreachable) }
         r
     }
     let until = std.sys.Clock.now() + 50 * SECOND
@@ -74,11 +74,6 @@ priv fn one(o: Options, w: yard.core.ClaimAnswer, lease: str, runtime: Option<ya
     say(o, "${w.project} #${w.number}, job ${w.job}: ${end.result}${if end.code == "" { "" } else { " (${end.code})" }}")
     std.sys.Fs.remove_tree(folder) ?? ()
     stop
-}
-
-priv fn failed(c: yard.core.Cause) -> yard.core.Finished {
-    let w = c.words()
-    yard.core.Finished { result: "failed", code: w.code.clone(), happened: w.happened.clone(), advice: w.advice.clone() }
 }
 
 priv struct Ran { ok: bool, text: str }
@@ -118,6 +113,8 @@ priv fn reason(r: Ran) -> str {
 priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str) -> Result<str, yard.core.Cause> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, yard.run.View } {
     let good = w.repo.starts_with("https://") || w.repo.starts_with("ssh://") || w.repo.starts_with("git@") || (o.local && w.repo.starts_with("/"))
     if !good { return .Err(.CloneFailed { said: "this runner does not clone from this address" }) }
+    // Git would take some other texts for options, and run programs that they name.
+    if !yard.core.is_branch(w.branch) || !(w.commit == "" || yard.core.is_commit(w.commit)) { return .Err(.CloneFailed { said: "the branch or the commit is not valid" }) }
     let to = "${o.home}/repositories/${yard.run.short_hash(w.repo)}.git"
     // A commit that is there already needs no connection.
     if w.commit != "" && watched("git", ["--git-dir", to.clone(), "cat-file", "-e", "${w.commit}^{commit}"], folder, 1).ok { return .Ok(to) }
@@ -135,15 +132,15 @@ priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str) -> Result<str,
 /// Finds the commit and reads the pipeline file at it.
 priv fn plan(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
     Report.line("Repository ${w.repo}")
-    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return (failed(c), false) }
+    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return (yard.core.Finished.failed(c), false) }
     let which = if w.commit == "" { "refs/heads/${w.branch}" } else { w.commit.clone() }
     let about = watched("git", ["--git-dir", git.clone(), "log", "-1", "--format=%H%n%an%n%s", which, "--"], folder, 1)
     let lines = about.text.lines()
-    if !about.ok || lines.len() < 2 { return (failed(.CloneFailed { said: if w.commit == "" { "there is no branch ${w.branch}" } else { "the commit ${w.commit} does not exist" } }), false) }
+    if !about.ok || lines.len() < 2 { return (yard.core.Finished.failed(.CloneFailed { said: if w.commit == "" { "there is no branch ${w.branch}" } else { "the commit ${w.commit} does not exist" } }), false) }
     let commit = lines[0].clone()
     Report.line("Commit $commit of ${w.branch}")
     let file = watched("git", ["--git-dir", git, "show", "$commit:${w.path}"], folder, 1)
-    if !file.ok { return (failed(.ConfigMissing { path: w.path.clone() }), false) }
+    if !file.ok { return (yard.core.Finished.failed(.ConfigMissing { path: w.path.clone() }), false) }
     Report.line("Pipeline file ${w.path}, ${file.text.len()} bytes")
     let _ = Report.close()
     // A longer name or message would only be cut by the server.
@@ -151,19 +148,20 @@ priv fn plan(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str) -> (
     for _ in 0..10 {
         match post(o.link, "/api/runner/jobs/${w.job}/plan", lease, p) {
             // The server has ended the job, and `finish` changes nothing any more.
-            .Said { status, .. } => if status < 500 { return (if status == 200 { yard.core.Finished { result: "passed" } } else { failed(.RunnerError { said: "The server refused the pipeline file with status $status." }) }, false) }
+            .Said { status, .. } => if status < 500 { return (if status == 200 { yard.core.Finished { result: "passed" } } else { yard.core.Finished.failed(.RunnerError { said: "The server refused the pipeline file with status $status." }) }, false) }
             .Silence { .. } => {}
         }
         pause(1_000)
     }
-    (failed(.ServerUnreachable), false)
+    (yard.core.Finished.failed(.ServerUnreachable), false)
 }
 
 priv fn cut(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most]) } }
 
-/// The code at the commit, as a repository of its own without credentials, and with what earlier steps made.
-priv fn checkout(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, code: str) -> Option<yard.core.Cause> needs { Uses, yard.run.View } {
-    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return .Some(c.clone()) }
+/// The code at the commit, as a repository of its own without credentials, and what earlier steps made, each in a folder of its own:
+/// unpacked over the code, a symbolic link in it could lead out of the folder.
+priv fn checkout(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, code: str) -> Result<Vec<str>, yard.core.Cause> needs { Uses, yard.run.View } {
+    let git = match mirror(o, w, folder) { .Ok(g) => g.clone(), .Err(c) => return .Err(c.clone()) }
     let commands: Vec<Vec<str>> = [
         ["--git-dir", git.clone(), "config", "uploadpack.allowAnySHA1InWant", "true"]
         ["init", "--quiet", code.clone()]
@@ -172,17 +170,21 @@ priv fn checkout(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, 
     ]
     for args in commands {
         let r = watched("git", args, folder, 5)
-        if !r.ok { return .Some(.CloneFailed { said: reason(r) }) }
+        if !r.ok { return .Err(.CloneFailed { said: reason(r) }) }
     }
+    let inputs: Vec<str> = []
     for from in w.needs {
+        let to = "$folder/inputs/$from"
+        std.sys.Fs.make_dir_all(to) catch { x => return .Err(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }) }
         let file = "$folder/outputs-$from.tar.gz"
         let got = try fetch(o, w, lease, from, file)
-        if got is .Err(c) { return .Some(c.clone()) }
-        let r = watched("tar", ["-xzf", file.clone(), "-C", code.clone()], folder, 5)
-        if !r.ok { return .Some(.RunnerError { said: "Could not unpack the outputs of an earlier step: ${reason(r)}" }) }
+        if got is .Err(c) { return .Err(c.clone()) }
+        let r = watched("tar", ["-xzf", file.clone(), "-C", to.clone()], folder, 5)
+        if !r.ok { return .Err(.RunnerError { said: "Could not unpack the outputs of an earlier step: ${reason(r)}" }) }
         std.sys.Fs.remove(file) ?? ()
+        inputs.push(to)
     }
-    .None
+    .Ok(inputs)
 }
 
 priv fn fetch(o: Options, w: yard.core.ClaimAnswer, lease: str, from: i64, file: str) needs { Uses } fails { yard.core.Cause } {
@@ -209,10 +211,10 @@ priv fn fetch(o: Options, w: yard.core.ClaimAnswer, lease: str, from: i64, file:
 priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, runtime: Option<yard.run.Runtime>) -> (yard.core.Finished, bool) needs { Uses, yard.run.View, Report } {
     let begun = std.sys.Clock.now()
     let parsed = try yard.core.parse(w.definition)
-    let .Ok(all) = parsed else { return (failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }), false) }
-    if w.place < 0 || w.place.to_u64() >= all.steps.len() { return (failed(.RunnerError { said: "The step does not exist in the pipeline file." }), false) }
+    let .Ok(all) = parsed else { return (yard.core.Finished.failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }), false) }
+    if w.place < 0 || w.place.to_u64() >= all.steps.len() { return (yard.core.Finished.failed(.RunnerError { said: "The step does not exist in the pipeline file." }), false) }
     let code = "$folder/code"
-    if checkout(o, w, lease, folder, code) is .Some(c) { return (ended_or(failed(c)), false) }
+    let inputs = match checkout(o, w, lease, folder, code) { .Ok(all) => all.clone(), .Err(c) => return (ended_or(yard.core.Finished.failed(c)), false) }
     // It is the only step here, and what it waits for is there.
     let step = all.steps[w.place.to_u64()].clone()
     step.depends_on = []
@@ -221,7 +223,7 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     let locks = "${std.path.parent(o.home) ?? o.home}/locks"
     std.sys.Fs.make_dir_all(locks) ?? ()
     let cached = true
-    let lock = std.sys.Fs.open("$locks/$project-${step.key}", .ReadWriteCreate) catch { x => return (failed(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }), false) }
+    let lock = std.sys.Fs.open("$locks/$project-${step.key}", .ReadWriteCreate) catch { x => return (yard.core.Finished.failed(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }), false) }
     defer std.sys.Fs.close_quiet(move lock)
     // Another build is using the cache, so this one goes without.
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => cached = false }
@@ -231,12 +233,12 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     let p = yard.core.Pipeline { concurrency: 1, steps: [step] }
     let prepared = (std.sys.Clock.now() - begun) / 1_000_000
     let states: Vec<yard.core.State> = [.Waiting]
-    let made = try yard.run.run(p, yard.run.Plan { code, folder: folder.clone(), project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [] }, mut states)
-    let .Ok(reports) = made else { return (failed(.RunnerError { said: "The runner could not start the step." }), false) }
+    let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [], inputs }, mut states)
+    let .Ok(reports) = made else { return (yard.core.Finished.failed(.RunnerError { said: "The runner could not start the step." }), false) }
     let r = reports[0].clone()
     let out = yard.core.Finished { result: "passed", prepare_ms: (prepared + r.prepare_ms).to_i64(), run_ms: r.run_ms.to_i64() }
     if r.cause is .Some(c) {
-        let f = failed(c)
+        let f = yard.core.Finished.failed(c)
         out.result = "failed"
         out.code = f.code.clone()
         out.happened = f.happened.clone()
@@ -248,10 +250,10 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     if r.state != .Passed {
         let asked = Report.ended() == .Canceled
         if asked { out.result = "canceled"; return (out, false) }
-        let f = failed(.RunnerError { said: "The runner was stopped while the step was running." })
+        let f = yard.core.Finished.failed(.RunnerError { said: "The runner was stopped while the step was running." })
         return (yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..f }, true)
     }
-    if got_outputs { if send_outputs(o, w, lease, folder, key) is .Some(c) { return (yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..failed(c) }, false) } }
+    if got_outputs { if send_outputs(o, w, lease, folder, key) is .Some(c) { return (yard.core.Finished { prepare_ms: out.prepare_ms, run_ms: out.run_ms, ..yard.core.Finished.failed(c) }, false) } }
     (out, false)
 }
 
@@ -262,7 +264,7 @@ priv const PART: u64 = 524_288
 
 priv fn send_outputs(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, key: str) -> Option<yard.core.Cause> needs { Uses, yard.run.View } {
     let file = "$folder/outputs.tar.gz"
-    let r = watched("tar", ["-czf", file.clone(), "-C", "$folder/$key/outputs", "."], folder, 5)
+    let r = watched("tar", ["-czf", file.clone(), "-C", "$folder/steps/$key/outputs", "."], folder, 5)
     if !r.ok { return .Some(.RunnerError { said: "Could not pack the outputs: ${reason(r)}" }) }
     let all = std.sys.Fs.read(file) catch { _ => return .Some(.RunnerError { said: "Could not read the packed outputs." }) }
     if all.len() > 52_428_800 { return .Some(.RunnerError { said: "The outputs are larger than 50 MiB." }) }

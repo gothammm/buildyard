@@ -20,11 +20,7 @@ pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000
 /// 64 hex digits that nobody can guess.
 pub fn secret() -> str needs { std.sys.Random } fails { bl.Fail } { std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail .Internal }) }
 
-pub fn is_secret(s: str) -> bool {
-    if s.len() != 64 { return false }
-    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
-    true
-}
+pub fn is_secret(s: str) -> bool { yard.core.is_hex(s, 64) }
 
 pub fn hash(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
 
@@ -83,9 +79,14 @@ pub fn log_in(name: str, password: str) -> str needs { sql.Db, bl.Log, std.sys.C
         fail .Unauthorized
     }
     let .Some(u) = found else { fail .Unauthorized }
+    new_session(u.id)?
+}
+
+pub fn new_session(user: i64) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    let now = now_ms()
     let key = secret()?
     let _ = change("DELETE FROM sessions WHERE expires_ms < ?", [sql.int(now)])?
-    let _ = change("INSERT INTO sessions (id, user_id, expires_ms) VALUES (?, ?, ?)", [sql.text(hash(key)), sql.int(u.id), sql.int(now + SESSION_DAYS * DAY_MS)])?
+    let _ = change("INSERT INTO sessions (id, user_id, expires_ms) VALUES (?, ?, ?)", [sql.text(hash(key)), sql.int(user), sql.int(now + SESSION_DAYS * DAY_MS)])?
     key
 }
 

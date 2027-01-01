@@ -52,3 +52,19 @@ pub struct Invalid { pub mistakes: Vec<Mistake> }
 pub const MAX_FILE_BYTES: u64 = 65_536
 pub const MAX_STEPS: u64 = 100
 pub const MAX_CONCURRENCY: u64 = 20
+
+/// Whether Git would take it for a branch and for nothing else, such as an option.
+pub fn is_branch(s: str) -> bool {
+    if s == "" || s.len() > 200 || s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s.contains("..") || s.contains("//") || s.contains("@{") { return false }
+    for b in std.bytes.of_str(s) { if b <= 32 || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false } }
+    true
+}
+
+/// `digits` small hex digits and nothing else, such as a commit or a secret.
+pub fn is_hex(s: str, digits: u64) -> bool {
+    if s.len() != digits { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+pub fn is_commit(s: str) -> bool { is_hex(s, 40) }

@@ -43,7 +43,7 @@ pub struct RunOptions {
 @derive(Eq, Show)
 pub struct Usage { pub text: str }
 
-pub const HELP: str = r#"Buildyard runs the pipeline of a project, each step in a sandbox of its own.
+pub const HELP: str = r#"Buildyard runs the pipeline of a project, each step in a sandbox.
 
 Usage:
   buildyard run [STEP...]   Run the pipeline of this folder, or some steps and what they wait for

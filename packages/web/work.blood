@@ -62,7 +62,7 @@ priv fn end_early(id: i64, state: str, reason: str, now: i64) needs { sql.Db, bl
 /// Gives the runner its next job, or nothing. The same claim gets the same job.
 pub fn claim(t: Token, a: yard.core.ClaimAsk) -> Option<yard.core.ClaimAnswer> needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     if !is_secret(a.claim) { fail bl.invalid("claim", "must be 64 hex digits") }
-    if a.name == "" || a.name.len() > 60 || a.system.len() > 40 || a.version.len() > 40 { fail bl.invalid("name", "must have 1 to 60 characters") }
+    if a.name == "" || a.name.len() > 60 || a.system.len() > 40 || a.isolation.len() > 20 || a.version.len() > 40 { fail bl.invalid("name", "must have 1 to 60 characters") }
     let now = now_ms()
     let _ = change("INSERT INTO runners (name, queue, isolation, system, version, seen_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (queue, name) DO UPDATE SET isolation = excluded.isolation, system = excluded.system, version = excluded.version, seen_ms = excluded.seen_ms", [sql.text(a.name), sql.text(t.queue), sql.text(a.isolation), sql.text(a.system), sql.text(a.version), sql.int(now)])?
     let lease = hash(a.claim)
@@ -178,7 +178,7 @@ pub fn add_outputs(data: str, j: Job, at: i64, bytes: [u8]) needs { sql.Db, bl.L
 
 /// The pipeline file as the runner found it. It becomes the jobs of the build, or the reason why it cannot.
 pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
-    if j.place != PLAN || a.commit.len() != 40 || a.message.len() > 500 || a.author.len() > 200 { fail .Conflict }
+    if j.place != PLAN || !yard.core.is_commit(a.commit) || a.message.len() > 500 || a.author.len() > 200 { fail .Conflict }
     let _ = change("UPDATE builds SET commit_sha = ?, message = ?, author = ? WHERE id = ?", [sql.text(a.commit), sql.text(a.message), sql.text(a.author), sql.int(j.build_id)])?
     let b = build_of(j.build_id)?
     let pipe = pipeline_of(b.pipeline_id)?
@@ -187,7 +187,7 @@ pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, st
         .Err(e) => {
             let said: Vec<str> = []
             for m in e.mistakes { said.push(if m.line > 0 { "${pipe.path}:${m.line}: ${m.text}" } else { "${pipe.path}: ${m.text}" }) }
-            finish(j, failed_by(.ConfigInvalid { said: std.text.join(said, "\n") }, 0))?
+            finish(j, yard.core.Finished.failed(.ConfigInvalid { said: std.text.join(said, "\n") }))?
             return
         }
     }
@@ -206,11 +206,6 @@ pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, st
     finish(j, yard.core.Finished { result: "passed", run_ms: now - j.started_ms })?
 }
 
-pub fn failed_by(c: yard.core.Cause, run_ms: i64) -> yard.core.Finished {
-    let w = c.words()
-    yard.core.Finished { result: "failed", code: w.code.clone(), happened: w.happened.clone(), advice: w.advice.clone(), run_ms }
-}
-
 priv fn short(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most])}..." } }
 
 /// Ends a running job for good.
@@ -224,10 +219,10 @@ pub fn finish(j: Job, a: yard.core.Finished) needs { sql.Db, bl.Log, bl.Live, st
 /// Ends what nobody works on any more. Any request can cause it, at most every 5 seconds.
 pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
-    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'running' AND lease_ms < ?", [sql.int(now)])? { finish(j, failed_by(.RunnerLost, now - j.started_ms))? }
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'running' AND lease_ms < ?", [sql.int(now)])? { finish(j, yard.core.Finished { run_ms: now - j.started_ms, ..yard.core.Finished.failed(.RunnerLost) })? }
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'queued' AND queued_ms < ?", [sql.int(now - DAY_MS)])? {
         let _ = change("UPDATE jobs SET state = 'running' WHERE id = ?", [sql.int(j.id)])?
-        finish(j, failed_by(.NoRunner { queue: j.queue.clone() }, 0))?
+        finish(j, yard.core.Finished.failed(.NoRunner { queue: j.queue.clone() }))?
     }
     // Outputs are only for the steps of the same build.
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE out_bytes > 0 AND build_id IN (SELECT id FROM builds WHERE finished_ms > 0 AND finished_ms < ?) LIMIT 20", [sql.int(now - DAY_MS)])? {

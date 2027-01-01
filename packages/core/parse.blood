@@ -194,6 +194,7 @@ priv fn Reader.step(mut r: Reader, s: yaml.NodeId, i: u64, image: Option<str>, e
     let own_image = r.text(s, "image", r.lines.step_key(i, "image"))
     let step_image: Option<str> = match (own_image, image) { (.Some(a), _) => .Some(a.clone()), (.None, .Some(b)) => .Some(b.clone()), _ => .None }
     if step_image.is_none() && !on_host { r.wrong(line, "step \"$key\" has no image. Write image in the step or at the top of the file") }
+    if step_image is .Some(x) { if x.starts_with("-") || x.contains(" ") || x.contains("\n") { r.wrong(r.lines.step_key(i, "image"), "\"$x\" is not the name of an image") } }
     let all_env = env.clone()
     for p in r.pairs(s, "env", r.lines.step_key(i, "env")) {
         all_env.retain { q => q.0 != p.0 }

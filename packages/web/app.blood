@@ -170,7 +170,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             let wrong = if !matches(form.field("old") ?? "", me.password) { "the current password is wrong" } else { wrong_account(me.name, form.field("new") ?? "") }
             if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)) }
             set_account(me.name, form.field("new") ?? "")?
-            return with_cookie(to("/settings?done=1"), o, log_in(me.name, form.field("new") ?? "")?, SESSION_DAYS * 86_400)
+            return with_cookie(to("/settings?done=1"), o, new_session(me.id)?, SESSION_DAYS * 86_400)
         }
         .Events => {
             let of = req.query("of") ?? ""
@@ -193,7 +193,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
     if route == .Pipe { return bl.Resp.html(200, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "")?) }
     if route == .Start {
         let branch = given(form, "branch")
-        if !is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.")?) }
+        if !yard.core.is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.")?) }
         return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
     }
     let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
@@ -250,8 +250,8 @@ priv fn hook(req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let push = req.json<Push>()?
     let branch = std.text.strip_prefix(push.ref_, "refs/heads/") ?? return bl.Resp.empty(204)
     // Forty zeros: the branch was deleted.
-    if !is_branch(branch) || push.after.len() != 40 || push.after == "0000000000000000000000000000000000000000" { return bl.Resp.empty(204) }
-    for b in std.bytes.of_str(push.after) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fail bl.invalid("after", "is not a commit") } }
+    if !yard.core.is_branch(branch) || push.after == "0000000000000000000000000000000000000000" { return bl.Resp.empty(204) }
+    if !yard.core.is_commit(push.after) { fail bl.invalid("after", "is not a commit") }
     if change("INSERT INTO deliveries (id, pipeline_id, received_ms) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", [sql.text("${p.id}:$id"), sql.int(p.id), sql.int(now_ms())])? == 0 { return bl.Resp.empty(204) }
     let _ = change("DELETE FROM deliveries WHERE received_ms < ?", [sql.int(now_ms() - 30 * DAY_MS)])?
     let c = push.head_commit.clone() ?? Commit {}

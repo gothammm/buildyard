@@ -394,6 +394,11 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 
 ## Security
 
+- **Outputs:** the runner copies them out of the sandbox only after it has checked that no part of the path is a symbolic link, because Docker would follow it to any file of the machine. Outputs of steps from other machines are unpacked into a folder each, not over the code.
+- **Commits and branches:** server and runner both check them (40 hex digits, a valid branch name), so that Git cannot take one for an option.
+- **Steps on the host** do not get the token of the runner. They have no sandbox, so only allow them for repositories you trust.
+- **Log of a step:** over 1 GiB of output ends it.
+- **Not limited yet:** the disk space of a container, and its access to the network. On a cloud machine, block its metadata address for containers. Webhook secrets are in the database as plain text. 30 wrong logins in 15 minutes lock the login for everyone.
 - **Passwords:** `packages/web/accounts.blood`. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited per address and overall. The first user is made with `buildyard user add`, never on an open page.
 - **Authorization:** every user is an administrator. Token scopes: `read`, `build`, `runner:<queue>`; there is no administrator token. Changes to users, tokens, pipelines, environments, secrets and outgoing webhooks require a browser session and a CSRF token, or `buildyard user add` on the server machine. `bl.auth.require_scope` accepts a browser session for any scope, so `/mcp` and runner routes require a Bearer token first. Approval and administration routes do the opposite and refuse every Bearer token.
 - **Secrets:** AES-256-GCM with a new nonce for each write; purpose, pipeline, environment and name as additional data; `BUILDYARD_KEY` outside the database. Values are write-only and sent only with the claim of a step that names them.

@@ -140,3 +140,8 @@ test "caches are presets or paths, and stay out of the way of the sandbox" {
     for bad in ["../x", "a:b", "/", "/work", "/buildyard/x", "\"a,b\""] { assert mistakes("$head    cache: [$bad]\n").len() == 1 }
     for bad in ["/etc", "../x", ".", "~/x"] { assert mistakes("$head    outputs: [$bad]\n").len() == 1 }
 }
+
+test "nothing that Git or Docker could take for an option" {
+    assert is_commit(std.text.repeat("a", 40)) && !is_commit("--upload-pack=touch /tmp/x;aaaaaaaaaaaaaaa") && !is_commit("")
+    assert (try parse("image: --privileged\nsteps:\n  - key: a\n    run: make\n")) is .Err(_)
+}

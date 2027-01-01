@@ -8,6 +8,7 @@ pub enum Cause {
     Signal { number: u64 }
     OutOfMemory { limit_mib: u64 }
     Timeout { minutes: u64 }
+    LogTooLong { limit_mib: u64 }
     OutputMissing { path: str }
     SecretMissing { name: str }
     ImagePull { image: str, said: str }
@@ -34,6 +35,7 @@ pub fn Cause.words(c: Cause) -> Words {
         .Signal { number } => Words { code: "signal", happened: "The command was ended by signal $number${signal_name(number)}.", advice: "See the end of the log." }
         .OutOfMemory { limit_mib } => Words { code: "oom", happened: "The step used more than its $limit_mib MiB of memory.", advice: "Raise memory in the step." }
         .Timeout { minutes } => Words { code: "timeout", happened: "The step passed its limit of $minutes ${if minutes == 1 { "minute" } else { "minutes" }}.", advice: "Find out what waits, or raise timeout in the step." }
+        .LogTooLong { limit_mib } => Words { code: "log_too_long", happened: "The step wrote more than $limit_mib MiB of output.", advice: "Write less to the log, or write it to a file in outputs." }
         .OutputMissing { path } => Words { code: "output_missing", happened: "The commands passed, but $path does not exist.", advice: "Correct outputs, or the command that writes it." }
         .SecretMissing { name } => Words { code: "secret_missing", happened: "$name is not set.", advice: "Add it to the file of the environment." }
         .ImagePull { image, said } => Words { code: "image_pull", happened: "Could not pull $image: $said", advice: "Correct image in the pipeline file, or log in to the registry." }

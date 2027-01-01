@@ -1,6 +1,6 @@
 /// Buildyard: a CI/CD tool that runs every step in a sandbox.
 Workspace {
-    members: ["packages/core", "packages/run", "packages/web", "packages/runner", "browser", "embed", "app"]
+    members: ["packages/core", "packages/run", "packages/web", "packages/runner", "browser", "embed", "site", "app"]
     toolchain: "0.0.28"
     grants: [
         // The HTTP stack: root certificates, sockets and timers.
