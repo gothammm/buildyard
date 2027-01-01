@@ -1,6 +1,6 @@
 # Architecture
 
-Status: design agreed by three reviews (control plane, execution, security). Built: milestones 1 and 2, see Milestones. Target: Blood 0.0.28, Bloodline 0.22, SQLite, MIT.
+Status: design agreed by three reviews (control plane, execution, security). Built: milestones 1 and 2, and environments with approvals of milestone 3, see Milestones. Target: Blood 0.0.28, Bloodline 0.22, SQLite, MIT.
 
 Buildyard is a self-hosted CI/CD tool. A server schedules builds, runners execute each step in a sandbox, and AI agents can fix failed and slow builds through MCP. People approve what must not happen without them.
 
@@ -93,7 +93,7 @@ Created on the server, never by the file. An environment has variables, secrets,
 
 - One job at a time in each environment. When a build starts to deploy, jobs of builds with a lower number that have not started are skipped (`superseded`), so old code never replaces new code. To roll back, `rebuild`, which gets a new number.
 - If the environment does not allow the branch, the job is skipped (`branch`). The rule is checked again at the claim, and the runner verifies that the commit is in the branch. `environment_denied` means that the environment does not exist, its rule changed after the job was created, or the commit is not in the branch.
-- A queue named by an environment takes only jobs of environments that name it; otherwise `config_invalid`. `sandbox: host` is refused on such a queue, because whoever can push controls a runner that allows host steps.
+- A queue named by an environment takes only jobs of environments that name it; otherwise `environment_denied`. `sandbox: host` is refused on such a queue, because whoever can push controls a runner that allows host steps.
 - An environment cannot be deleted while a job that uses it is not final (409).
 - Each deployment is recorded: build, commit, person who approved, result, duration.
 - `buildyard run` skips steps with an environment unless `--environment NAME=FILE` gives its variables.
@@ -103,8 +103,8 @@ Created on the server, never by the file. An environment has variables, secrets,
 An environment requires approval when it is created; a person can turn that off. A step can add `approval: required` in the file. The file can only add an approval, never remove one.
 
 1. When its dependencies are met, the job becomes `blocked`. It holds no runner, no concurrency slot and no environment.
-2. The page shows the commits since the last deployment, the commands and the environment. **Only a browser session can approve or reject.** Every Bearer token is refused, so the CLI, MCP and agents cannot.
-3. The approval covers the commit and the whole resolved step: commands, image, variables, secret names, network and dependencies, stored as a hash and compared at the claim. The page shows all of them. `start_build` and `rebuild` accept no variables. A rebuild needs a new approval.
+2. The page shows what is deployed now, the commit, the commands and the environment. **Only a browser session can approve or reject.** Every Bearer token is refused, so the CLI, MCP and agents cannot.
+3. The approval covers the commit and the whole resolved step: commands, image, variables, secret names, network and dependencies, stored as a hash and compared at the claim. The hash also covers the rules of the environment and its variables and secrets, so a changed secret needs a new approval. The page shows all of them, secrets by name. `start_build` and `rebuild` accept no variables. A rebuild needs a new approval.
 4. Without a decision it ends after 7 days with `approval_expired`. Rejected: `rejected`, with an optional note. Both are `canceled`, not failures.
 
 Limit: this separates tokens from people. An agent that controls a person's signed-in browser acts as that person.
@@ -232,7 +232,7 @@ cache: [blood, node_modules, ~/.cache/tool]
 - **Presets** for what tools fetch and compile: `blood`, `npm`, `pnpm`, `cargo`, `go`, `pip`, `uv`. Anything else is a path.
 - **Each step has its own**, so steps that run at the same time never write to the same folder. That matters with gVisor, where file locks do not reach other sandboxes.
 - **No key.** The tools check what they find against the lockfile. `buildyard cache clear` starts again from nothing, `--no-cache` runs once without.
-- **On a server**, caches are also separate for each branch and system. A new branch starts from a copy of the one of the default branch and can only write its own, so a branch cannot poison `main`. Steps with an environment read the cache of the default branch and write none.
+- **On a server**, caches are also separate for each branch and system. A new branch starts from a copy of the one of the default branch and can only write its own, so a branch cannot poison `main`. Steps with an environment use none, because every step of the default branch could have put something into it.
 - If two builds want the same cache, the second uses a temporary copy of the one of the default branch, or none while that is in use.
 - Unused for 7 days, or above 10 GiB in total: deleted, oldest first.
 
@@ -295,17 +295,15 @@ CREATE TABLE pipelines (
   queue TEXT NOT NULL, min_isolation TEXT NOT NULL, hook_sealed BLOB,
   next_number INTEGER NOT NULL, created_ms INTEGER NOT NULL, archived_ms INTEGER);
 
+-- An approval is part of its job: approval, approved_hash, decided_by, decided_ms, note. Deployments are the jobs of an environment.
 CREATE TABLE environments (
-  id INTEGER PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, url TEXT, branches TEXT NOT NULL, variables TEXT NOT NULL,
-  approval INTEGER NOT NULL DEFAULT 1, queue TEXT, min_isolation TEXT NOT NULL,
-  created_ms INTEGER NOT NULL, UNIQUE (pipeline_id, name));
+  id INTEGER PRIMARY KEY AUTOINCREMENT, pipeline_id INTEGER NOT NULL REFERENCES pipelines (id) ON DELETE CASCADE, name TEXT NOT NULL, url TEXT NOT NULL, branches TEXT NOT NULL, approval INTEGER NOT NULL DEFAULT 1, queue TEXT NOT NULL, isolation TEXT NOT NULL, created_ms INTEGER NOT NULL, UNIQUE (pipeline_id, name));
 
-CREATE TABLE secrets (
-  id INTEGER PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
-  environment_id INTEGER REFERENCES environments(id) ON DELETE CASCADE,  -- NULL: every step
-  name TEXT NOT NULL, sealed BLOB NOT NULL, updated_ms INTEGER NOT NULL);
-CREATE UNIQUE INDEX secrets_name ON secrets (pipeline_id, ifnull(environment_id, 0), name);
+CREATE TABLE variables (
+  id INTEGER PRIMARY KEY, environment_id INTEGER NOT NULL REFERENCES environments (id) ON DELETE CASCADE, name TEXT NOT NULL, sealed TEXT NOT NULL, secret INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL, UNIQUE (environment_id, name));
+
+CREATE TABLE audit (
+  id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
 
 CREATE TABLE problems (
   id INTEGER PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
@@ -364,21 +362,6 @@ CREATE TABLE job_depends (
   depends_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   PRIMARY KEY (job_id, depends_id));
 
-CREATE TABLE approvals (
-  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-  commit_sha TEXT NOT NULL, spec_hash TEXT NOT NULL,
-  requested_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
-  decision TEXT,                                 -- approved rejected expired
-  decided_by TEXT REFERENCES bl_auth_users(id) ON DELETE SET NULL,
-  decided_ms INTEGER, note TEXT);
-
-CREATE TABLE deployments (                       -- kept when the build is deleted
-  id INTEGER PRIMARY KEY, environment_id INTEGER NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
-  job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-  build_number INTEGER NOT NULL, commit_sha TEXT NOT NULL, author TEXT NOT NULL, approved_by TEXT,
-  state TEXT NOT NULL, reason TEXT, started_ms INTEGER NOT NULL, finished_ms INTEGER);
-CREATE INDEX deployments_latest ON deployments (environment_id, id);
-
 CREATE TABLE outputs (
   job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   path TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, expires_ms INTEGER,
@@ -405,10 +388,12 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 - **Wrong passwords:** five in 15 minutes for each browser that has logged in before, known by a signed cookie, and five for each name from all others, which share a limit of 30. Strangers can therefore keep new browsers out for a while, but nobody who has logged in before.
 - **Passwords:** `packages/web/accounts.blood`. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited, see Wrong passwords. The first user is made with `buildyard user add`, never on an open page.
 - **Authorization:** every user is an administrator. Token scopes: `read`, `build`, `runner:<queue>`; there is no administrator token. Changes to users, tokens, pipelines, environments, secrets and outgoing webhooks require a browser session and a CSRF token, or `buildyard user add` on the server machine. `bl.auth.require_scope` accepts a browser session for any scope, so `/mcp` and runner routes require a Bearer token first. Approval and administration routes do the opposite and refuse every Bearer token.
+- **The runner believes only Git:** before it runs a step, it compares the pipeline file from the server with the one in the commit (`definition_changed`), and for an environment it fetches again and checks that the commit is in the branch (`environment_denied`). A changed database cannot bring commands to a runner. Files from steps before are not covered: a build step of the same commit decides what a deployment step finds in `outputs`.
+- **Changes:** approvals and changes to environments, variables, runner tokens, pipelines and passwords are listed with person and time on the page Settings, never with values.
 - **Secrets:** AES-256-GCM with a new nonce for each write; purpose, pipeline, environment and name as additional data; `BUILDYARD_KEY` outside the database. Values are write-only and sent only with the claim of a step that names them.
 - **Masking:** exact values, also across chunks. This prevents accidents, not intent.
 - **Webhooks:** HMAC-SHA256 over the raw body before parsing, delivery ids once. Forks are never built.
-- **Trust:** whoever can push a branch can run any command in a sandbox and read the secrets of the pipeline that are not in an environment. Secrets for production belong in an environment, which only its allowed branches reach. Protect those branches on the Git host, because an agent with push access to `main` changes what an approval is asked for.
+- **Trust:** whoever can push a branch can run any command in a sandbox. So a pipeline has no secrets of its own: they belong to an environment, which only its allowed branches reach. Protect those branches on the Git host, because an agent with push access to `main` changes what an approval is asked for.
 - **Untrusted text:** logs, error lines, step and branch names, commit messages and problem notes. MCP returns them as plain text and marked as such, and no tool can approve, show secrets or make tokens. The page and the CLI render colours only and drop all other escape codes; `--raw` turns this off in the CLI.
 
 ## MCP tools
@@ -426,7 +411,7 @@ Bearer token only, same functions as the API.
 
 1. **Built:** `run`, `validate`, `cache clear`: parser, scheduler, sandboxes, caches, outputs, limits, failures, logs.
 2. **Built:** `serve`, `runner`, `local`, `user add`: login, webhooks, log streaming, build pages.
-3. Environments, approvals, deployments, reports, OpenTelemetry.
+3. **Built:** environments, secrets, approvals, deployments. Next: reports, OpenTelemetry.
 4. MCP, problems, events, installer, `update`.
 
 ## Not in version 1

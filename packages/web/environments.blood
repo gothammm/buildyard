@@ -1,0 +1,158 @@
+/// Environments: who may deploy where, with which variables and secrets, and the approvals of people.
+namespace yard.web
+
+@derive(sql.Row)
+pub struct Environment { pub id: i64, pub pipeline_id: i64, pub name: str, pub url: str, pub branches: str, pub approval: i64, pub queue: str, pub isolation: str }
+
+@derive(sql.Row)
+pub struct Variable { pub id: i64, pub environment_id: i64, pub name: str, sealed: str, pub secret: i64, pub updated_ms: i64, pub updated_by: str }
+
+priv const E: str = "id, pipeline_id, name, url, branches, approval, queue, isolation"
+priv const V: str = "id, environment_id, name, sealed, secret, updated_ms, updated_by"
+priv const MAX_VALUE: u64 = 32_768
+
+pub fn environments(pipeline_id: i64) -> Vec<Environment> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Environment>("SELECT $E FROM environments WHERE pipeline_id = ? ORDER BY name", [sql.int(pipeline_id)])? }
+pub fn environment(pipeline_id: i64, name: str) -> Option<Environment> needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Environment>("SELECT $E FROM environments WHERE pipeline_id = ? AND name = ?", [sql.int(pipeline_id), sql.text(name)])? }
+pub fn environment_of(id: i64) -> Option<Environment> needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Environment>("SELECT $E FROM environments WHERE id = ?", [sql.int(id)])? }
+pub fn variables(environment_id: i64) -> Vec<Variable> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Variable>("SELECT $V FROM variables WHERE environment_id = ? ORDER BY name", [sql.int(environment_id)])? }
+
+/// A queue of an environment only takes its jobs, so that nobody else can run something on those machines.
+pub fn is_reserved(queue: str) -> bool needs { sql.Db, bl.Log } fails { bl.Fail } { count("SELECT count(*) AS n FROM environments WHERE queue = ?", [sql.text(queue)])? > 0 }
+
+pub fn Environment.allows(env: Environment, branch: str) -> bool {
+    for rule in env.branches.split(" ") { if rule != "" && yard.core.branch_matches(rule, branch) { return true } }
+    false
+}
+
+/// Why an environment cannot be like this, or nothing.
+pub fn wrong_environment(x: Environment) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    if x.name == "" || x.name.len() > 40 || slug_of(x.name) != x.name || x.name == "new" { return "The name can have 1 to 40 small letters, digits and dashes." }
+    if x.url != "" {
+        if !(x.url.starts_with("https://") || x.url.starts_with("http://")) || x.url.len() > 500 { return "The address must start with https://." }
+        for b in std.bytes.of_str(x.url) { if b <= 32 || b == 127 { return "The address cannot have spaces." } }
+    }
+    if x.branches == "" || x.branches.len() > 1_000 { return "Name at least one branch." }
+    for rule in x.branches.split(" ") {
+        let sample = if rule.ends_with("*") { "${rule[0..rule.len() - 1]}x" } else { rule.clone() }
+        if !yard.core.is_branch(sample) { return "\"$rule\" is not the name of a branch. A * can only be at the end." }
+    }
+    if x.isolation != "container" && x.isolation != "gvisor" { return "Choose the sandbox." }
+    if x.queue != "" {
+        if slug_of(x.queue) != x.queue || x.queue.len() > 40 { return "The queue can have small letters, digits and dashes." }
+        if count("SELECT count(*) AS n FROM pipelines WHERE queue = ?", [sql.text(x.queue)])? > 0 { return "A pipeline uses this queue for all of its steps. Choose one that only environments use." }
+    }
+    ""
+}
+
+/// Adds the environment if `x.id` is 0, and changes it otherwise. Its name stays.
+pub fn save_environment(x: Environment, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let approval = if x.approval == 1 { "with approval" } else { "without approval" }
+    let what = "${x.name}: branches ${x.branches}, $approval, sandbox ${x.isolation}${if x.queue == "" { "" } else { ", queue ${x.queue}" }}"
+    if x.id == 0 {
+        let _ = change("INSERT INTO environments (pipeline_id, name, url, branches, approval, queue, isolation, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(x.pipeline_id), sql.text(x.name), sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(now_ms())])?
+        note(who, "Added the environment $what")?
+    } else {
+        let _ = change("UPDATE environments SET url = ?, branches = ?, approval = ?, queue = ?, isolation = ? WHERE id = ?", [sql.text(x.url), sql.text(x.branches), sql.int(x.approval), sql.text(x.queue), sql.text(x.isolation), sql.int(x.id)])?
+        note(who, "Changed the environment $what")?
+    }
+}
+
+/// 409 while a job needs it.
+pub fn remove_environment(x: Environment, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if count("SELECT count(*) AS n FROM jobs WHERE environment_id = ? AND finished_ms = 0", [sql.int(x.id)])? > 0 { fail .Conflict }
+    let _ = change("DELETE FROM environments WHERE id = ?", [sql.int(x.id)])?
+    note(who, "Deleted the environment ${x.name}")?
+}
+
+/// What the text is sealed for. With `secret` in it, nobody who can write to the database can turn a secret into a variable that pages show.
+priv fn purpose(environment_id: i64, name: str, secret: i64) -> str { "variable:$environment_id:$secret:$name" }
+
+/// Why a variable cannot be like this, or nothing.
+pub fn wrong_variable(name: str, value: str, secret: bool) -> str {
+    if !yard.core.is_variable(name) || name.len() > 100 { return "The name can have letters, digits and _, and no digit at the start." }
+    if name.upper().starts_with("BUILDYARD_") { return "Names that start with BUILDYARD_ are for Buildyard." }
+    if value == "" || value.len() > MAX_VALUE { return "The value must have 1 to $MAX_VALUE characters." }
+    if value.contains("\0") { return "The value cannot have a zero byte." }
+    // Shorter ones are not hidden in logs, because they would hide half of the log.
+    if secret && value.trim().len() < 8 { return "A secret must have at least 8 characters, so that it can be hidden in logs." }
+    ""
+}
+
+pub fn set_variable(key: str, x: Environment, name: str, value: str, secret: bool, who: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    let kind: i64 = if secret { 1 } else { 0 }
+    let text = seal(key, purpose(x.id, name, kind), value)?
+    let _ = change("INSERT INTO variables (environment_id, name, sealed, secret, updated_ms, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (environment_id, name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret, updated_ms = excluded.updated_ms, updated_by = excluded.updated_by", [sql.int(x.id), sql.text(name), sql.text(text), sql.int(kind), sql.int(now_ms()), sql.text(who)])?
+    note(who, "Set the ${if secret { "secret" } else { "variable" }} $name of ${x.name}")?
+}
+
+pub fn remove_variable(x: Environment, name: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if change("DELETE FROM variables WHERE environment_id = ? AND name = ?", [sql.int(x.id), sql.text(name)])? > 0 { note(who, "Deleted $name of ${x.name}")? }
+}
+
+priv fn value_of(key: str, v: Variable) -> str fails { bl.Fail } { unseal(key, purpose(v.environment_id, v.name, v.secret), v.sealed)? }
+
+/// The value of a variable for a page. Nothing ever shows a secret again.
+pub fn shown_value(key: str, v: Variable) -> Option<str> fails { bl.Fail } { if v.secret == 0 { .Some(value_of(key, v)?) } else { .None } }
+
+/// What a step gets: every variable of its environment, and only the secrets that it names. The name of the first one that is missing, if any.
+pub fn given_to(key: str, environment_id: i64, step: yard.core.Step) -> (Vec<yard.core.Pair>, Vec<yard.core.Pair>, Option<str>) needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let open: Vec<yard.core.Pair> = []
+    let hidden: Vec<yard.core.Pair> = []
+    for v in variables(environment_id)? {
+        if v.secret == 0 { open.push(yard.core.Pair { name: v.name.clone(), value: value_of(key, v)? }) }
+        else if step.secrets.contains(v.name) { hidden.push(yard.core.Pair { name: v.name.clone(), value: value_of(key, v)? }) }
+    }
+    for name in step.secrets {
+        let found = false
+        for h in hidden { if h.name == name { found = true } }
+        if !found { return (open, hidden, .Some(name.clone())) }
+    }
+    (open, hidden, .None)
+}
+
+/// Changes when anything changes that a person sees before they approve: the code, the step, the environment or its variables.
+pub fn spec_hash(b: Build, j: Job) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let parts: Vec<str> = [b.commit_sha.clone(), b.branch.clone(), b.definition.clone(), "${j.place}", j.queue.clone(), j.isolation.clone(), "${j.environment_id}"]
+    if j.environment_id > 0 {
+        let .Some(x) = environment_of(j.environment_id)? else { fail bl.Fail.Conflict }
+        for s in [x.name.clone(), x.url.clone(), x.branches.clone(), "${x.approval}", x.queue.clone(), x.isolation.clone()] { parts.push(s.clone()) }
+        for v in variables(x.id)? { parts.push(v.name.clone()); parts.push(v.sealed.clone()) }
+    }
+    // With its length before each part, no two lists give the same text.
+    let all = ""
+    for s in parts { all.push("${s.len()}:$s") }
+    hash(all)
+}
+
+/// Whether a newer build has started to deploy there. Older code must not replace it.
+pub fn is_superseded(j: Job) -> bool needs { sql.Db, bl.Log } fails { bl.Fail } {
+    j.environment_id > 0 && count("SELECT count(*) AS n FROM jobs WHERE environment_id = ? AND build_id > ? AND started_ms > 0", [sql.int(j.environment_id), sql.int(j.build_id)])? > 0
+}
+
+/// A person lets a step run, or not. `spec` is what their page showed: if anything changed since then, it is a 409.
+pub fn decide(j: Job, spec: str, yes: bool, who: str, words: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let b = build_of(j.build_id)?
+    if j.state != "blocked" || b.cancel_ms > 0 || spec != spec_hash(b, j)? { fail .Conflict }
+    let now = now_ms()
+    let more = if words == "" { "" } else { ": ${short(words, 500)}" }
+    if yes {
+        if is_superseded(j)? { fail .Conflict }
+        if change("UPDATE jobs SET state = 'queued', queued_ms = ?, approved_hash = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(spec), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)])? == 0 { fail .Conflict }
+        note(who, "Approved ${j.step} of build ${b.number}, commit ${b.commit_sha}$more")?
+    } else {
+        if change("UPDATE jobs SET state = 'canceled', reason = 'rejected', finished_ms = ?, decided_by = ?, decided_ms = ?, note = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.text(who), sql.int(now), sql.text(short(words, 500)), sql.int(j.id)])? == 0 { fail .Conflict }
+        note(who, "Rejected ${j.step} of build ${b.number}, commit ${b.commit_sha}$more")?
+    }
+    settle(b.id)?
+}
+
+@derive(sql.Row)
+pub struct Note { pub at_ms: i64, pub who: str, pub what: str }
+
+/// Writes down who changed what. Values are never in it.
+pub fn note(who: str, what: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = change("INSERT INTO audit (at_ms, who, what) VALUES (?, ?, ?)", [sql.int(now_ms()), sql.text(who), sql.text(what)])? }
+
+pub fn notes(many: i64) -> Vec<Note> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Note>("SELECT at_ms, who, what FROM audit ORDER BY id DESC LIMIT ?", [sql.int(many)])? }
+
+/// The last jobs that ran in an environment.
+pub fn deployments(environment_id: i64, many: i64) -> Vec<Job> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Job>("SELECT $J FROM jobs WHERE environment_id = ? AND started_ms > 0 ORDER BY started_ms DESC, id DESC LIMIT ?", [sql.int(environment_id), sql.int(many)])? }

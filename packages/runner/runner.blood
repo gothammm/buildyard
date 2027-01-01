@@ -35,7 +35,7 @@ pub fn work(o: Options) needs { Uses } fails { std.sys.IoError } {
         }
         let system = match docker { .Some(d) => d.1.replace("aarch64", "arm64").replace("x86_64", "amd64"), .None => "" }
         let isolation = match docker { .Some(d) => if d.0 == .DockerGvisor { "gvisor" } else { "container" }, .None => "none" }
-        match post(o.link, "/api/runner/claim", "", yard.core.ClaimAsk { claim: claim.clone(), name: o.name.clone(), isolation, system, host: o.allow_host, version: o.version.clone() }) {
+        match post(o.link, "/api/runner/claim", "", yard.core.ClaimAsk { claim: claim.clone(), name: o.name.clone(), isolation, system, host: o.allow_host, version: o.version.clone(), environments: true }) {
             .Said { status, body } => {
                 if status == 401 { say(o, "the server does not know this token"); pause(30_000); continue }
                 if quiet && status < 300 { quiet = false; say(o, "connected again") }
@@ -130,14 +130,14 @@ priv fn reason(r: Ran) -> str {
 }
 
 /// Brings the mirror of the repository up to date and gives its folder.
-priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str) -> Result<str, yard.core.Cause> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, yard.run.View } {
+priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str, fresh: bool = false) -> Result<str, yard.core.Cause> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, yard.run.View } {
     let good = w.repo.starts_with("https://") || w.repo.starts_with("ssh://") || w.repo.starts_with("git@") || (o.local && w.repo.starts_with("/"))
     if !good { return .Err(.CloneFailed { said: "this runner does not clone from this address" }) }
     // Git would take some other texts for options, and run programs that they name.
     if !yard.core.is_branch(w.branch) || !(w.commit == "" || yard.core.is_commit(w.commit)) { return .Err(.CloneFailed { said: "the branch or the commit is not valid" }) }
     let to = "${o.home}/repositories/${yard.run.short_hash(w.repo)}.git"
-    // A commit that is there already needs no connection.
-    if w.commit != "" && watched("git", ["--git-dir", to.clone(), "cat-file", "-e", "${w.commit}^{commit}"], folder, 1).ok { return .Ok(to) }
+    // A commit that is there already needs no connection, unless it matters which branches have it now.
+    if !fresh && w.commit != "" && watched("git", ["--git-dir", to.clone(), "cat-file", "-e", "${w.commit}^{commit}"], folder, 1).ok { return .Ok(to) }
     if !(std.sys.Fs.exists("$to/HEAD") ?? false) {
         std.sys.Fs.remove_tree(to) ?? ()
         let r = watched("git", ["clone", "--quiet", "--mirror", "--", w.repo.clone(), to.clone()], folder, 5)
@@ -147,6 +147,19 @@ priv fn mirror(o: Options, w: yard.core.ClaimAnswer, folder: str) -> Result<str,
         if !r.ok { return .Err(.CloneFailed { said: reason(r) }) }
     }
     .Ok(to)
+}
+
+/// Believes only Git about what runs here: the pipeline file must be the one in the commit, and for an environment the commit must be in the
+/// branch. So nobody who only has the token of another runner, or the server alone, can bring a command of their own to the secrets.
+priv fn verified(o: Options, w: yard.core.ClaimAnswer, folder: str, step: yard.core.Step) -> Option<yard.core.Cause> needs { Uses, yard.run.View } {
+    if (step.environment.clone() ?? "") != w.environment { return .Some(.EnvironmentDenied { said: "The server did not send the environment that the step names." }) }
+    if !yard.core.is_commit(w.commit) { return .Some(.CloneFailed { said: "the commit is not valid" }) }
+    let git = match mirror(o, w, folder, w.environment != "") { .Ok(g) => g.clone(), .Err(c) => return .Some(c.clone()) }
+    let file = watched("git", ["--git-dir", git.clone(), "show", "${w.commit}:${w.path}"], folder, 1)
+    if !file.ok || file.text != w.definition { return .Some(.DefinitionChanged { commit: w.commit.clone() }) }
+    if w.environment == "" { return .None }
+    if !watched("git", ["--git-dir", git, "merge-base", "--is-ancestor", w.commit.clone(), "refs/heads/${w.branch}"], folder, 1).ok { return .Some(.EnvironmentDenied { said: "The commit ${w.commit} is not in the branch ${w.branch}." }) }
+    .None
 }
 
 /// Finds the commit and reads the pipeline file at it.
@@ -233,27 +246,32 @@ priv fn command(o: Options, w: yard.core.ClaimAnswer, lease: str, folder: str, r
     let parsed = try yard.core.parse(w.definition)
     let .Ok(all) = parsed else { return (yard.core.Finished.failed(.RunnerError { said: "The server and this runner read the pipeline file differently. Use the same version of both." }), false) }
     if w.place < 0 || w.place.to_u64() >= all.steps.len() { return (yard.core.Finished.failed(.RunnerError { said: "The step does not exist in the pipeline file." }), false) }
+    if verified(o, w, folder, all.steps[w.place.to_u64()]) is .Some(c) { return (ended_or(yard.core.Finished.failed(c)), false) }
     let code = "$folder/code"
     let inputs = match checkout(o, w, lease, folder, code) { .Ok(all) => all.clone(), .Err(c) => return (ended_or(yard.core.Finished.failed(c)), false) }
     // It is the only step here, and what it waits for is there.
     let step = all.steps[w.place.to_u64()].clone()
     step.depends_on = []
+    // What a person set for the environment wins over the file.
+    for v in w.variables { step.env.retain { q => q.0 != v.name }; step.env.push((v.name.clone(), v.value.clone())) }
+    let secrets = [(v.name.clone(), v.value.clone()) for v in w.secrets]
     // Another branch never writes to the caches of the default one.
     let project = yard.run.short_hash("${o.link.server} ${w.project}${if w.branch == w.default_branch { "" } else { " ${w.branch}" }}")
     let locks = "${std.path.parent(o.home) ?? o.home}/locks"
     std.sys.Fs.make_dir_all(locks) ?? ()
-    let cached = true
+    // Another step could have left something in a cache, so a step with secrets starts without.
+    let cached = w.environment == ""
     let lock = std.sys.Fs.open("$locks/$project-${step.key}", .ReadWriteCreate) catch { x => return (yard.core.Finished.failed(.RunnerError { said: "${x.path}: ${std.sys.IoKind.message(x.kind)}" }), false) }
     defer std.sys.Fs.close_quiet(move lock)
     // Another build is using the cache, so this one goes without.
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => cached = false }
-    if !cached && step.cache.len() > 0 { Report.line("[buildyard] Another build is using the cache of this step, so it runs without.") }
+    if !cached && step.cache.len() > 0 { Report.line(if w.environment == "" { "[buildyard] Another build is using the cache of this step, so it runs without." } else { "[buildyard] Steps with an environment run without caches." }) }
     let key = step.key.clone()
     let got_outputs = step.outputs.len() > 0
     let p = yard.core.Pipeline { concurrency: 1, steps: [step] }
     let prepared = (std.sys.Clock.now() - begun) / 1_000_000
     let states: Vec<yard.core.State> = [.Waiting]
-    let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [], inputs, blocked: blocked.clone() }, mut states)
+    let made = try yard.run.run(p, yard.run.Plan { code, folder: "$folder/steps", project, id: "${w.job}-${lease[0..6]}", runtime, allow_host: o.allow_host, cached, environments: [(w.environment.clone(), secrets)], inputs, blocked: blocked.clone() }, mut states)
     let .Ok(reports) = made else { return (yard.core.Finished.failed(.RunnerError { said: "The runner could not start the step." }), false) }
     let r = reports[0].clone()
     let out = yard.core.Finished { result: "passed", prepare_ms: (prepared + r.prepare_ms).to_i64(), run_ms: r.run_ms.to_i64() }

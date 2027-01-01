@@ -209,6 +209,7 @@ priv fn Reader.step(mut r: Reader, s: yaml.NodeId, i: u64, image: Option<str>, e
         if mebibytes(m) is .Some(n) { disk = n } else { r.wrong(r.lines.step_key(i, "disk"), "disk must be such as 500m or 40g") }
     }
     if on_host && r.doc.get(s, "disk").is_some() { r.wrong(r.lines.step_key(i, "disk"), "a step with sandbox: host has no limit for disk") }
+    if r.doc.get(s, "secrets").is_some() && r.doc.get(s, "environment").is_none() { r.wrong(r.lines.step_key(i, "secrets"), "secrets belong to an environment, so the step needs one") }
     let network = match r.text(s, "network", r.lines.step_key(i, "network")) {
         .None | .Some("full") => true
         .Some("none") => false

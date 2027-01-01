@@ -2,7 +2,7 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
@@ -16,6 +16,12 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/p/{slug}/{number}", .Show)
     .post("/p/{slug}/{number}/cancel", .Cancel)
     .post("/p/{slug}/{number}/rebuild", .Rebuild)
+    .post("/p/{slug}/{number}/decide", .Decide)
+    .get("/p/{slug}/environments/{env}", .Env)
+    .post("/p/{slug}/environments/{env}", .SaveEnv)
+    .post("/p/{slug}/environments/{env}/set", .SetVariable)
+    .post("/p/{slug}/environments/{env}/drop", .DropVariable)
+    .post("/p/{slug}/environments/{env}/delete", .DropEnv)
     .get("/jobs/{id}/log", .Log)
     .get("/jobs/{id}/rows", .Rows)
     .get("/runners", .Runners)
@@ -151,7 +157,7 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             let wrong = if !is_repo(f.repo, o.local) { "The repository must start with https:// or git@, without a password in it${if o.local { ", or be the full path of a folder" } else { "" }}." } else if slug_of(f.queue) != f.queue || f.queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
             if wrong == "" {
                 match try add_pipeline(f.name, f.repo, f.branch, f.queue, o.key) {
-                    .Ok(p) => return to("/p/${p.slug}")
+                    .Ok(p) => { note(me.name, "Added the pipeline ${p.name}, ${p.repo}")?; return to("/p/${p.slug}") }
                     .Err(x) => wrong = why(x)
                 }
             }
@@ -162,19 +168,20 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
             let name = given(form, "name")
             let queue = given(form, "queue")
             let wrong = if name == "" || name.len() > 60 { "The name must have 1 to 60 characters." } else if slug_of(queue) != queue || queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
-            let made = if wrong == "" { add_token(name, queue)? } else { "" }
+            let made = if wrong == "" { note(me.name, "Made the runner token $name for the queue $queue")?; add_token(name, queue)? } else { "" }
             return bl.Resp.html(if wrong == "" { 200 } else { 422 }, runners_page(Shell { title: "Runners", here: "Runners", live: "", ..shell }, csrf, made, wrong, o.url)?)
         }
-        .RemoveToken => { remove_token(number(req.param("id"))?)?; return to("/runners") }
-        .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
+        .RemoveToken => { let id = number(req.param("id"))?; for t in tokens()? { if t.id == id { note(me.name, "Deleted the runner token ${t.name}")? } }; remove_token(id)?; return to("/runners") }
+        .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some(), notes(50)?, now_ms()))
         .Theme => {
             let t = given(form, "theme")
             return to("/settings").with_added_header("set-cookie", "theme=${if t == "light" || t == "dark" { t } else { "" }}; Path=/; Max-Age=31536000; SameSite=Lax")
         }
         .Password => {
             let wrong = if !matches(form.field("old") ?? "", me.password) { "the current password is wrong" } else { wrong_account(me.name, form.field("new") ?? "") }
-            if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)) }
+            if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false, notes(50)?, now_ms())) }
             set_account(me.name, form.field("new") ?? "")?
+            note(me.name, "Changed their password")?
             return with_cookie(to("/settings?done=1"), o, cookie(o), new_session(me.id)?, SESSION_DAYS * 86_400)
         }
         .Events => {
@@ -202,18 +209,75 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
         if !yard.core.is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.")?) }
         return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
     }
+    if route == .Env || route == .SaveEnv || route == .SetVariable || route == .DropVariable || route == .DropEnv { return for_environment(o, route, req, form, p, me, csrf, shell)? }
     let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
     match route {
+        .Decide => {
+            let .Some(j) = job(number(.Some(given(form, "job")))?)? else { fail bl.Fail.NotFound }
+            if j.build_id != b.id { fail bl.Fail.NotFound }
+            let word = given(form, "decision")
+            if word != "approve" && word != "reject" { fail bl.invalid("decision", "is missing") }
+            let page = "/p/${p.slug}/${b.number}?step=${j.step}"
+            match try decide(j, given(form, "spec"), word == "approve", me.name, given(form, "note")) {
+                // Without a step in the address, the page shows what runs or waits next.
+                .Ok(_) => to(if word == "approve" { "/p/${p.slug}/${b.number}" } else { page })
+                .Err(.Conflict) => bl.Resp.html(409, problem_page(Shell { title: "Nothing was decided", live: "", ..shell }, "Nothing was decided", "The step, its environment or its state changed since you opened the page. <a href=\"$page\">Look at it again</a>"))
+                .Err(f) => fail f.clone()
+            }
+        }
         .Cancel => { cancel(b)?; to("/p/${p.slug}/${b.number}") }
         .Rebuild => to("/p/${p.slug}/${start(p, Start { branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), source: "rebuild", by: me.name.clone() })?}")
-        _ => bl.Resp.html(200, build_page(Shell { title: "${p.name} #${b.number}", live: "/events?of=${b.id}", ..shell }, csrf, p, b, req.query("step") ?? "", o.data)?)
+        _ => bl.Resp.html(200, build_page(Shell { title: "${p.name} #${b.number}", live: "/events?of=${b.id}", ..shell }, csrf, p, b, req.query("step") ?? "", o.data, o.key)?)
+    }
+}
+
+priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p: Pipeline, me: User, csrf: str, shell: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let name = req.param("env") ?? ""
+    let found = environment(p.id, name)?
+    let adds = name == "new"
+    if found.is_none() && !adds { fail bl.Fail.NotFound }
+    let x = found ?? Environment { id: 0, pipeline_id: p.id, name: "", url: "", branches: p.default_branch.clone(), approval: 1, queue: "", isolation: "container" }
+    let s = Shell { title: if adds { "Add environment" } else { "${x.name} · ${p.name}" }, live: "", ..shell.clone() }
+    let here = "/p/${p.slug}/environments/${x.name}"
+    match route {
+        .SaveEnv => {
+            let rules = [r.clone() for r in given(form, "branches").replace(",", " ").split(" ") if r != ""]
+            let y = Environment { name: if adds { given(form, "name") } else { x.name.clone() }, url: given(form, "url"), branches: std.text.join(rules, " "), approval: if form.field("approval").is_some() { 1 } else { 0 }, queue: given(form, "queue"), isolation: given(form, "isolation"), ..x }
+            let wrong = wrong_environment(y)?
+            if wrong == "" && adds && environment(p.id, y.name)?.is_some() { wrong = "There is an environment with this name." }
+            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, y, o.key, wrong, "")?) }
+            save_environment(y, me.name)?
+            return to("/p/${p.slug}/environments/${y.name}")
+        }
+        _ => if adds && route != .Env { fail bl.Fail.NotFound }
+    }
+    match route {
+        .SetVariable => {
+            let called = given(form, "name")
+            // Browsers send line ends as CR LF, and keys in files have LF.
+            let value = (form.field("value") ?? "").replace("\r\n", "\n")
+            let secret = form.field("secret").is_some()
+            let wrong = wrong_variable(called, value, secret)
+            if wrong == "" && variables(x.id)?.len() >= 200 { wrong = "An environment can have 200 variables." }
+            // The value is not sent back: it may be a secret.
+            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, x, o.key, "", wrong)?) }
+            set_variable(o.key, x, called, value, secret, me.name)?
+            to(here)
+        }
+        .DropVariable => { remove_variable(x, given(form, "name"), me.name)?; to(here) }
+        .DropEnv => match try remove_environment(x, me.name) {
+            .Ok(_) => to("/p/${p.slug}")
+            .Err(.Conflict) => bl.Resp.html(409, problem_page(s, "Not deleted", "A build still needs this environment. Cancel it or let it end first."))
+            .Err(f) => fail f.clone()
+        }
+        _ => bl.Resp.html(200, environment_page(s, csrf, p, x, o.key, "", "")?)
     }
 }
 
 priv fn for_runner(o: Options, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let t = runner_token(req)?
     if route == .Claim {
-        return match claim(t, req.json<yard.core.ClaimAsk>()?)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204) }
+        return match claim(t, req.json<yard.core.ClaimAsk>()?, o.key)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204) }
     }
     let j = leased(t, req, number(req.param("id"))?)?
     match route {

@@ -8,11 +8,11 @@ pub struct Pipeline { pub id: i64, pub slug: str, pub name: str, pub repo: str, 
 pub struct Build { pub id: i64, pub pipeline_id: i64, pub number: i64, pub state: str, pub source: str, pub commit_sha: str, pub branch: str, pub message: str, pub author: str, pub definition: str, pub created_by: str, pub cancel_ms: i64, pub created_ms: i64, pub started_ms: i64, pub finished_ms: i64 }
 
 @derive(sql.Row)
-pub struct Job { pub id: i64, pub build_id: i64, pub place: i64, pub step: str, pub label: str, pub queue: str, pub system: str, pub isolation: str, pub on_host: i64, pub state: str, pub reason: str, pub happened: str, pub advice: str, pub command: str, pub error_line: i64, pub runner: str, pub lease_ms: i64, pub log_bytes: i64, pub log_raw: i64, pub log_lines: i64, pub out_bytes: i64, pub queued_ms: i64, pub started_ms: i64, pub prepare_ms: i64, pub run_ms: i64, pub finished_ms: i64 }
+pub struct Job { pub id: i64, pub build_id: i64, pub place: i64, pub step: str, pub label: str, pub queue: str, pub system: str, pub isolation: str, pub on_host: i64, pub state: str, pub reason: str, pub happened: str, pub advice: str, pub command: str, pub error_line: i64, pub runner: str, pub lease_ms: i64, pub log_bytes: i64, pub log_raw: i64, pub log_lines: i64, pub out_bytes: i64, pub queued_ms: i64, pub started_ms: i64, pub prepare_ms: i64, pub run_ms: i64, pub finished_ms: i64, pub environment: str, pub environment_id: i64, pub approval: i64, pub approved_hash: str, pub decided_by: str, pub decided_ms: i64, pub note: str }
 
 priv const P: str = "id, slug, name, repo, default_branch, path, queue, hook"
 priv const B: str = "id, pipeline_id, number, state, source, commit_sha, branch, message, author, definition, created_by, cancel_ms, created_ms, started_ms, finished_ms"
-priv const J: str = "id, build_id, place, step, label, queue, system, isolation, on_host, state, reason, happened, advice, command, error_line, runner, lease_ms, log_bytes, log_raw, log_lines, out_bytes, queued_ms, started_ms, prepare_ms, run_ms, finished_ms"
+priv const J: str = "id, build_id, place, step, label, queue, system, isolation, on_host, state, reason, happened, advice, command, error_line, runner, lease_ms, log_bytes, log_raw, log_lines, out_bytes, queued_ms, started_ms, prepare_ms, run_ms, finished_ms, environment, environment_id, approval, approved_hash, decided_by, decided_ms, note"
 
 /// The place of the job that reads the pipeline file, before the first step.
 pub const PLAN: i64 = -1
@@ -26,7 +26,7 @@ pub fn build(pipeline_id: i64, number: i64) -> Option<Build> needs { sql.Db, bl.
 pub fn jobs(build_id: i64) -> Vec<Job> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Job>("SELECT $J FROM jobs WHERE build_id = ? ORDER BY place", [sql.int(build_id)])? }
 pub fn job(id: i64) -> Option<Job> needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Job>("SELECT $J FROM jobs WHERE id = ?", [sql.int(id)])? }
 
-pub fn is_open(state: str) -> bool { state == "queued" || state == "running" || state == "waiting" || state == "canceling" }
+pub fn is_open(state: str) -> bool { state == "queued" || state == "running" || state == "waiting" || state == "blocked" || state == "canceling" }
 
 /// A name as part of an address: small letters, digits and dashes.
 pub fn slug_of(name: str) -> str {
@@ -52,6 +52,7 @@ pub fn add_pipeline(name: str, repo: str, default_branch: str, queue: str, key: 
     let slug = slug_of(name)
     if slug == "" || name.len() > 60 { fail bl.invalid("name", "must have 1 to 60 characters, with a letter or digit") }
     if slug == "new" || pipeline(slug)?.is_some() { fail bl.invalid("name", "is in use") }
+    if is_reserved(queue)? { fail bl.invalid("queue", "is only for an environment") }
     if !yard.core.is_branch(default_branch) { fail bl.invalid("branch", "is not the name of a branch") }
     let _ = change("INSERT INTO pipelines (slug, name, repo, default_branch, path, queue, hook, next_number, created_ms) VALUES (?, ?, ?, ?, '.buildyard/pipeline.yml', ?, ?, 1, ?)", [sql.text(slug), sql.text(name), sql.text(repo), sql.text(default_branch), sql.text(queue), sql.text(seal(key, "hook:$slug", secret()?)?), sql.int(now_ms())])?
     let .Some(p) = pipeline(slug)? else { fail bl.Fail.Internal }

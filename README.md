@@ -17,6 +17,8 @@ Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood)
 
 - **Parallel steps with clear order.** Set `concurrency`, and each step says with `depends_on` what it waits for. The build page draws it.
 - **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors, disk space and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
+- **Deployments with approval.** An environment has its own secrets and says which branches can deploy. A person sees the commands and the commit before they approve.
+- **Secrets stay secret.** Encrypted, never shown again, hidden in logs, and only for the steps that name them.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
 - **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
 - **Exact failures.** The command, its line in the pipeline file, the cause such as out of memory or a timeout, and the log line that looks like the error.
@@ -26,7 +28,7 @@ Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood)
 - **Small to run.** One program and a SQLite file.
 - **Light and dark, desktop and phone.**
 
-Next: environments with secrets, approvals for deployments, reports and OpenTelemetry, then MCP tools with which AI agents fix failed and slow builds. On a server, steps with an environment or an approval are skipped until then.
+Next: reports and OpenTelemetry, then MCP tools with which AI agents fix failed and slow builds.
 
 ## Install
 

@@ -1,7 +1,7 @@
 /// The program `buildyard`: reads the command line, asks the other packages to do the work, and prints.
 namespace buildyard
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 const FILE: str = ".buildyard/pipeline.yml"
 
 /// Ends the program early, with a sentence.

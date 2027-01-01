@@ -9,7 +9,8 @@ pub const MAX_OUTPUTS: i64 = 52_428_800
 priv fn state_of(j: Job, steps: Vec<yard.core.Step>) -> yard.core.State {
     match j.state {
         "waiting" => .Waiting
-        "queued" => .Queued
+        // It only waits for a person instead of a runner.
+        "queued" | "blocked" => .Queued
         "running" => .Running
         "passed" => .Passed
         "failed" => .Failed { soft: j.place >= 0 && steps[j.place.to_u64()].soft_fail }
@@ -31,42 +32,61 @@ pub fn settle(build_id: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fa
     let all = jobs(build_id)?
     let asked = b.cancel_ms > 0
     let states: Vec<yard.core.State> = []
-    let ids: Vec<i64> = []
+    let mine: Vec<Job> = []
     let plan: yard.core.State = .Passed
-    for j in all { if j.place == PLAN { plan = state_of(j, steps); if asked && plan == .Queued { plan = .Skipped { why: .Canceled }; end_early(j.id, "canceled", "cancel", now)? } } else { states.push(state_of(j, steps)); ids.push(j.id) } }
-    if states.len() == steps.len() {
+    for j in all { if j.place == PLAN { plan = state_of(j, steps); if asked && plan == .Queued { plan = .Skipped { why: .Canceled }; end_early(j.id, "canceled", "cancel", now)? } } else { states.push(state_of(j, steps)); mine.push(j.clone()) } }
+    let again = states.len() == steps.len()
+    while again {
+        again = false
         let before = states.clone()
         yard.core.advance(steps, mut states, asked)
         for i in 0..states.len() {
             if states[i] == before[i] { continue }
             match states[i] {
-                .Queued => { let _ = change("UPDATE jobs SET state = 'queued', queued_ms = ? WHERE id = ? AND state = 'waiting'", [sql.int(now), sql.int(ids[i])])? }
-                .Skipped { why } => end_early(ids[i], if why == .Canceled { "canceled" } else { "skipped" }, if why == .Canceled { "cancel" } else { "dependency" }, now)?
+                .Queued => if is_superseded(mine[i])? {
+                    end_early(mine[i].id, "skipped", "superseded", now)?
+                    // What waits for it must hear of that.
+                    states[i] = .Skipped { why: .Dependency }
+                    again = true
+                } else {
+                    let next = if mine[i].approval == 1 { "blocked" } else { "queued" }
+                    let _ = change("UPDATE jobs SET state = ?, queued_ms = ? WHERE id = ? AND state = 'waiting'", [sql.text(next), sql.int(now), sql.int(mine[i].id)])?
+                    mine[i].state = next
+                }
+                .Skipped { why } => end_early(mine[i].id, if why == .Canceled { "canceled" } else { "skipped" }, if why == .Canceled { "cancel" } else { "dependency" }, now)?
                 _ => {}
             }
         }
     }
     let open = !plan.is_final()
+    let busy = open
     let running = plan == .Running
-    for s in states { if !s.is_final() { open = true }; if s == .Running { running = true } }
-    let state = if open { if asked { "canceling" } else if running || b.started_ms > 0 { "running" } else { "queued" } }
-        else if asked { "canceled" } else if plan == .Passed && yard.core.passed(states) { "passed" } else { "failed" }
+    let hard = false
+    for i in 0..states.len() {
+        let s = states[i]
+        if !s.is_final() { open = true }
+        if s == .Running { running = true }
+        if s == .Running || (s == .Queued && mine[i].state != "blocked") { busy = true }
+        if s is .Failed { soft } && !soft { hard = true }
+    }
+    let state = if open { if asked { "canceling" } else if !busy { "blocked" } else if running || b.started_ms > 0 { "running" } else { "queued" } }
+        else if asked { "canceled" } else if plan != .Passed || hard { "failed" } else if yard.core.passed(states) { "passed" } else { "canceled" }
     let _ = change("UPDATE builds SET state = ?, finished_ms = ? WHERE id = ? AND finished_ms = 0", [sql.text(state), sql.int(if open { 0 } else { now }), sql.int(build_id)])?
     tell(build_id)
 }
 
 priv fn end_early(id: i64, state: str, reason: str, now: i64) needs { sql.Db, bl.Log } fails { bl.Fail } {
-    let _ = change("UPDATE jobs SET state = ?, reason = ?, finished_ms = ? WHERE id = ? AND state IN ('waiting', 'queued')", [sql.text(state), sql.text(reason), sql.int(now), sql.int(id)])?
+    let _ = change("UPDATE jobs SET state = ?, reason = ?, finished_ms = ? WHERE id = ? AND state IN ('waiting', 'queued', 'blocked')", [sql.text(state), sql.text(reason), sql.int(now), sql.int(id)])?
 }
 
 /// Gives the runner its next job, or nothing. The same claim gets the same job.
-pub fn claim(t: Token, a: yard.core.ClaimAsk) -> Option<yard.core.ClaimAnswer> needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.ClaimAnswer> needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     if !is_secret(a.claim) { fail bl.invalid("claim", "must be 64 hex digits") }
     if a.name == "" || a.name.len() > 60 || a.system.len() > 40 || a.isolation.len() > 20 || a.version.len() > 40 { fail bl.invalid("name", "must have 1 to 60 characters") }
     let now = now_ms()
     let _ = change("INSERT INTO runners (name, queue, isolation, system, version, seen_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (queue, name) DO UPDATE SET isolation = excluded.isolation, system = excluded.system, version = excluded.version, seen_ms = excluded.seen_ms", [sql.text(a.name), sql.text(t.queue), sql.text(a.isolation), sql.text(a.system), sql.text(a.version), sql.int(now)])?
     let lease = hash(a.claim)
-    if row_of<Job>("SELECT $J FROM jobs WHERE lease = ? AND state = 'running'", [sql.text(lease)])? is .Some(j) { return .Some(work(j)?) }
+    if row_of<Job>("SELECT $J FROM jobs WHERE lease = ? AND state = 'running'", [sql.text(lease)])? is .Some(j) { return .Some(with_secrets(key, j)?) }
     let rank = match a.isolation { "gvisor" => 2u64, "container" => 1u64, _ => 0u64 }
     for b in rows_of<Build>("SELECT $B FROM builds WHERE state IN ('queued', 'running') ORDER BY id", [])? {
         let all = jobs(b.id)?
@@ -86,13 +106,63 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk) -> Option<yard.core.ClaimAnswer> n
                     if rank < std.num.max(least, 1) { continue }
                 }
             }
-            let _ = change("UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued'", [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])?
+            if j.place != PLAN {
+                if !a.environments && j.environment_id > 0 { continue }
+                let cause = refusal(b, j, key)?
+                if cause is .Some(c) { refuse(j, c)?; continue }
+            }
+            // One job at a time in an environment.
+            let taken = change("UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued' AND (environment_id = 0 OR NOT EXISTS (SELECT 1 FROM jobs o WHERE o.environment_id = jobs.environment_id AND o.state = 'running'))", [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])?
+            if taken == 0 { continue }
             let _ = change("UPDATE builds SET started_ms = ? WHERE id = ? AND started_ms = 0", [sql.int(now), sql.int(b.id)])?
+            if j.environment_id > 0 { supersede(j, now)? }
             settle(b.id)?
-            return .Some(work(j)?)
+            return .Some(with_secrets(key, j)?)
         }
     }
     .None
+}
+
+/// Why a queued step must not start after all. Everything that was checked before is checked again here, the last place before it runs.
+priv fn refusal(b: Build, j: Job, key: str) -> Option<yard.core.Cause> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let step = steps_of(b)[j.place.to_u64()].clone()
+    if (step.environment.is_some() && j.environment_id == 0) || ((step.needs_approval || j.approval == 1) && j.decided_ms == 0) { return .Some(.EnvironmentDenied { said: "The step has no approval or no environment." }) }
+    if j.approval == 1 {
+        let now_is = spec_hash(b, j) catch { _ => "" }
+        if j.approved_hash == "" || j.approved_hash != now_is { return .Some(.EnvironmentDenied { said: "The step, the environment or its variables changed after ${j.decided_by} approved." }) }
+    }
+    if j.environment_id == 0 {
+        // The queue may belong to an environment since the build was planned.
+        if is_reserved(j.queue)? { return .Some(.EnvironmentDenied { said: "The queue ${j.queue} is only for an environment." }) }
+        return .None
+    }
+    let .Some(x) = environment_of(j.environment_id)? else { return .Some(.EnvironmentDenied { said: "The environment ${j.environment} does not exist any more." }) }
+    if !x.allows(b.branch) { return .Some(.EnvironmentDenied { said: "The environment ${x.name} does not allow the branch ${b.branch}." }) }
+    if x.approval == 1 && j.approval == 0 { return .Some(.EnvironmentDenied { said: "The environment ${x.name} needs an approval now." }) }
+    if x.queue != "" && x.queue != j.queue || (x.isolation == "gvisor" && j.isolation != "gvisor") { return .Some(.EnvironmentDenied { said: "The queue or the sandbox of ${x.name} changed after the build was planned." }) }
+    if given_to(key, x.id, step)?.2 is .Some(name) { return .Some(.SecretMissing { name: name.clone() }) }
+    .None
+}
+
+/// Ends a queued job with a failure, without a runner.
+priv fn refuse(j: Job, c: yard.core.Cause) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    if change("UPDATE jobs SET state = 'running' WHERE id = ? AND state = 'queued'", [sql.int(j.id)])? > 0 { finish(j, yard.core.Finished.failed(c))? }
+}
+
+/// Older builds cannot deploy any more once this one has started to.
+priv fn supersede(j: Job, now: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    for o in rows_of<Job>("SELECT $J FROM jobs WHERE environment_id = ? AND build_id < ? AND state IN ('waiting', 'queued', 'blocked')", [sql.int(j.environment_id), sql.int(j.build_id)])? {
+        end_early(o.id, "skipped", "superseded", now)?
+        settle(o.build_id)?
+    }
+}
+
+/// The work with the variables and secrets of its environment. Only an answer to a claim has them.
+priv fn with_secrets(key: str, j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let w = work(j)?
+    if j.environment_id == 0 { return w }
+    let got = given_to(key, j.environment_id, steps_of(build_of(j.build_id)?)[j.place.to_u64()])?
+    yard.core.ClaimAnswer { environment: j.environment.clone(), variables: got.0.clone(), secrets: got.1.clone(), ..w }
 }
 
 priv fn work(j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { bl.Fail } {
@@ -192,18 +262,52 @@ pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, st
         }
     }
     let now = now_ms()
+    let places: Vec<Place> = []
+    for s in p.steps {
+        let here = s.branches.is_empty()
+        for rule in s.branches { if yard.core.branch_matches(rule, b.branch) { here = true } }
+        places.push(place_of(s, pipe, b.branch, here)?)
+    }
     sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
         let _ = sql.exec("UPDATE builds SET definition = ? WHERE id = ?", [sql.text(a.file), sql.int(b.id)])?
         for i in 0..p.steps.len() {
             let s = p.steps[i].clone()
-            let here = s.branches.is_empty()
-            for rule in s.branches { if yard.core.branch_matches(rule, b.branch) { here = true } }
-            // Environments and approvals are not part of this version, so what needs them must not run.
-            let why = if !here { "branch" } else if s.environment.is_some() { "environment" } else if s.needs_approval { "approval" } else { "" }
-            let _ = sql.exec("INSERT INTO jobs (build_id, place, step, label, queue, system, isolation, on_host, state, reason, finished_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(b.id), sql.int(i.to_i64()), sql.text(s.key), sql.text(s.label), sql.text(s.queue.clone() ?? pipe.queue), sql.text(s.system.clone() ?? ""), sql.text(s.min_isolation.name()), sql.int(if s.on_host { 1 } else { 0 }), sql.text(if why == "" { "waiting" } else { "skipped" }), sql.text(why), sql.int(if why == "" { 0 } else { now })])?
+            let t = places[i].clone()
+            let _ = sql.exec("INSERT INTO jobs (build_id, place, step, label, queue, system, isolation, on_host, state, reason, happened, advice, finished_ms, environment, environment_id, approval) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(b.id), sql.int(i.to_i64()), sql.text(s.key), sql.text(s.label), sql.text(t.queue), sql.text(s.system.clone() ?? ""), sql.text(t.isolation), sql.int(if s.on_host { 1 } else { 0 }), sql.text(t.state), sql.text(t.reason), sql.text(t.happened), sql.text(t.advice), sql.int(if t.state == "waiting" { 0 } else { now }), sql.text(s.environment.clone() ?? ""), sql.int(t.environment_id), sql.int(if t.approval { 1 } else { 0 })])?
         }
     } } catch { x => fail broken(x) }
     finish(j, yard.core.Finished { result: "passed", run_ms: now - j.started_ms })?
+}
+
+priv struct Place { state: str = "waiting", reason: str = "", happened: str = "", advice: str = "", queue: str, isolation: str, environment_id: i64 = 0, approval: bool = false }
+
+/// Where a step runs and what it needs before. The environment decides, and the file can only ask for more.
+priv fn place_of(s: yard.core.Step, pipe: Pipeline, branch: str, here: bool) -> Place needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let t = Place { queue: s.queue.clone() ?? pipe.queue, isolation: s.min_isolation.name().clone(), approval: s.needs_approval }
+    if !here { t.state = "skipped"; t.reason = "branch"; return t }
+    let denied = ""
+    if s.environment is .Some(name) {
+        if environment(pipe.id, name)? is .Some(x) {
+            if !x.allows(branch) { t.state = "skipped"; t.reason = "branch"; return t }
+            t.environment_id = x.id
+            if x.approval == 1 { t.approval = true }
+            if x.isolation == "gvisor" { t.isolation = "gvisor" }
+            if x.queue != "" {
+                t.queue = x.queue.clone()
+                // Whoever can push would control the machine.
+                if s.on_host { denied = "Steps with sandbox: host cannot run in the queue of the environment $name." }
+            }
+        } else { denied = "The environment $name does not exist." }
+    }
+    if t.environment_id == 0 && denied == "" && is_reserved(t.queue)? { denied = "The queue ${t.queue} is only for an environment." }
+    if denied != "" {
+        let f = yard.core.Finished.failed(.EnvironmentDenied { said: denied })
+        t.state = "failed"
+        t.reason = f.code.clone()
+        t.happened = f.happened.clone()
+        t.advice = f.advice.clone()
+    }
+    t
 }
 
 priv fn short(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most])}..." } }
@@ -223,6 +327,10 @@ pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Cloc
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'queued' AND queued_ms < ?", [sql.int(now - DAY_MS)])? {
         let _ = change("UPDATE jobs SET state = 'running' WHERE id = ?", [sql.int(j.id)])?
         finish(j, yard.core.Finished.failed(.NoRunner { queue: j.queue.clone() }))?
+    }
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'blocked' AND queued_ms < ?", [sql.int(now - 7 * DAY_MS)])? {
+        end_early(j.id, "canceled", "approval_expired", now)?
+        settle(j.build_id)?
     }
     // Outputs are only for the steps of the same build.
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE out_bytes > 0 AND build_id IN (SELECT id FROM builds WHERE finished_ms > 0 AND finished_ms < ?) LIMIT 20", [sql.int(now - DAY_MS)])? {

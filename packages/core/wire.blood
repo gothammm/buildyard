@@ -12,7 +12,12 @@ pub struct ClaimAsk {
     pub system: str
     pub host: bool
     pub version: str
+    /// The runner checks the commit and the pipeline file itself, and knows environments. Older ones get none of their jobs.
+    pub environments: bool = false
 }
+
+@derive(std.Json)
+pub struct Pair { pub name: str, pub value: str }
 
 @derive(std.Json)
 pub struct ClaimAnswer {
@@ -31,6 +36,11 @@ pub struct ClaimAnswer {
     pub definition: str
     /// The jobs whose outputs the step gets.
     pub needs: Vec<i64>
+    /// Empty for a step without one.
+    pub environment: str = ""
+    pub variables: Vec<Pair> = []
+    /// Only those that the step names.
+    pub secrets: Vec<Pair> = []
 }
 
 /// The answer to every message about a job.

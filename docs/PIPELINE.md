@@ -2,7 +2,7 @@
 
 The file `.buildyard/pipeline.yml` defines the steps of a build, their order and the sandbox of each step. `buildyard run`, `buildyard local` and a Buildyard server read the same file. The path is fixed: a file named `pipeline.yaml` is not read.
 
-This page describes Buildyard 0.2.0.
+This page describes Buildyard 0.3.0.
 
 - [Quick start](#quick-start)
 - [All properties](#all-properties)
@@ -259,7 +259,7 @@ With `soft_fail: true`, a failure of the step does not fail the build, and the s
   soft_fail: true
 ```
 
-> Known issue in 0.2.0, fixed in the next version: with `buildyard run`, the steps that depend on a step with `outputs` fail with `sandbox_start` when that step ended with a soft failure or was skipped by `branches`. Servers are not affected.
+> In 0.2.0, `buildyard run` failed such steps with `sandbox_start` if the step before them has `outputs`. Later versions run them.
 
 ### `branches`
 
@@ -423,7 +423,7 @@ The system that a runner must have.
 
 ## Deployments
 
-> **Servers do not run these steps yet.** In 0.2.0, a server skips every step with `environment` or `approval`, and the steps that depend on it. The build can still pass. `buildyard run` supports all three properties.
+On a server, a person creates the environment on the page of the pipeline: its variables and secrets, the branches that can deploy, and whether a person must approve. The file can only name it.
 
 ```yaml
 image: alpine:3.22
@@ -445,7 +445,11 @@ buildyard run --environment production=.env.production --approve deploy
 
 ### `environment`
 
-The name of the environment that the step deploys to. `buildyard run` skips the step unless you pass `--environment NAME=FILE`, and then sets every variable in the file for this step.
+The name of the environment that the step deploys to.
+
+**On a server**, the step gets every variable of the environment, and the secrets that it lists in [`secrets`](#secrets). Variables of the environment replace those in `env`. If the environment does not allow the branch, the step is skipped. If it does not exist, the step fails with `environment_denied`. One step at a time runs in an environment, and once a build starts to deploy, older builds cannot. These steps run without [`cache`](#cache), because another step could have left something in it.
+
+**With `buildyard run`**, the step is skipped unless you pass `--environment NAME=FILE`, and then gets every variable in the file.
 
 The file has one `NAME=VALUE` in each line. Empty lines and lines that start with `#` are ignored, and quotes around a value are removed. Keep the file out of Git.
 
@@ -455,11 +459,17 @@ The values are replaced by `[NAME]` in the log. Values shorter than 4 characters
 
 The names of the variables that the step needs from its environment. If one is missing, the step fails with `secret_missing` before any command runs.
 
-The list is a check and not a filter: the step receives all variables of the environment. A step with `secrets` but without `environment` always fails.
+A server sends a step only the secrets in this list. `buildyard run` gives the step all variables of the file. `secrets` without `environment` is an error.
+
+> The log shows `[NAME]` instead of the value. That protects against mistakes, not against intent: a command can encode a secret before it prints it, or send it somewhere. Whoever can push to a branch that the environment allows decides what the commands are, so protect those branches and read the commands before you approve.
 
 ### `approval`
 
-`approval: required` makes the step wait for the consent of a person. It is the only value. `buildyard run` skips the step unless you pass `--approve` with its key. A step with an environment as well needs both options.
+`approval: required` makes the step wait for a person. It is the only value. An environment can require the same for all of its steps, and the file cannot turn that off.
+
+On a server, the page of the build shows the commands, the commit, the variables and the names of the secrets. Only a person who is logged in can approve there, never a token. If anything of it changes after the approval, the step fails with `environment_denied`. Without an answer, it is canceled after 7 days.
+
+`buildyard run` skips the step unless you pass `--approve` with its key. A step with an environment as well needs both options.
 
 ## Validation
 
@@ -493,7 +503,9 @@ Each failed step has a code. These are the ones that depend on the file:
 | `timeout` | The commands took too long | [`timeout`](#timeout) |
 | `log_too_long` | More than 1 GiB of log output | [`run`](#run) |
 | `output_missing` | A path in `outputs` does not exist | [`outputs`](#outputs) |
-| `secret_missing` | The environment lacks a variable | [`secrets`](#secrets) |
+| `secret_missing` | The environment lacks a secret | [`secrets`](#secrets) |
+| `environment_denied` | The environment does not exist or does not allow the step, or something changed after the approval | [`environment`](#environment) |
+| `definition_changed` | The pipeline file that the server sent is not the one in the commit | |
 | `sandbox_denied` | The machine does not allow what the step asks for | [`isolation`](#isolation), [`sandbox`](#sandbox) |
 | `sandbox_start` | Docker is not running, or refused the limits | [`cpus`](#cpus) |
 | `no_runner` | No suitable runner within 24 hours | [`queue`](#queue), [`system`](#system) |

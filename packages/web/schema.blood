@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }] }
 }
 
 priv const FIRST: str = r#"
@@ -20,4 +20,20 @@ CREATE INDEX jobs_state ON jobs (state, id);
 CREATE INDEX jobs_lease ON jobs (lease);
 CREATE TABLE chunks (job_id INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE, at INTEGER NOT NULL, bytes INTEGER NOT NULL, first_line INTEGER NOT NULL, lines INTEGER NOT NULL, PRIMARY KEY (job_id, at));
 CREATE TABLE deliveries (id TEXT PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines (id) ON DELETE CASCADE, received_ms INTEGER NOT NULL);
+"#
+
+// Ids of environments are never used again: sealed texts and old deployments name them.
+priv const SECOND: str = r#"
+CREATE TABLE environments (id INTEGER PRIMARY KEY AUTOINCREMENT, pipeline_id INTEGER NOT NULL REFERENCES pipelines (id) ON DELETE CASCADE, name TEXT NOT NULL, url TEXT NOT NULL, branches TEXT NOT NULL, approval INTEGER NOT NULL DEFAULT 1, queue TEXT NOT NULL, isolation TEXT NOT NULL, created_ms INTEGER NOT NULL, UNIQUE (pipeline_id, name));
+CREATE TABLE variables (id INTEGER PRIMARY KEY, environment_id INTEGER NOT NULL REFERENCES environments (id) ON DELETE CASCADE, name TEXT NOT NULL, sealed TEXT NOT NULL, secret INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL, UNIQUE (environment_id, name));
+CREATE TABLE audit (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
+ALTER TABLE jobs ADD COLUMN environment TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN environment_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN approval INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN approved_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN decided_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT '';
+CREATE INDEX jobs_environment ON jobs (environment_id, state);
+CREATE UNIQUE INDEX jobs_place ON jobs (build_id, place);
 "#

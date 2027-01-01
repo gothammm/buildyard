@@ -14,12 +14,12 @@ priv fn post(path: str, body: str, key: str) -> bl.Resp needs { bl.Web } {
     bl.Web.respond(bl.Req.post(path, body.clone()).with_header("host", HOST).with_header("sec-fetch-site", "same-origin").with_header("content-type", "application/x-www-form-urlencoded").with_header("cookie", "buildyard=$key"))
 }
 
-priv fn ask(c: str) -> yard.core.ClaimAsk { yard.core.ClaimAsk { claim: std.text.repeat(c, 64), name: "runner-$c", isolation: "gvisor", system: "linux/arm64", host: false, version: "0" } }
+priv fn ask(c: str) -> yard.core.ClaimAsk { yard.core.ClaimAsk { claim: std.text.repeat(c, 64), name: "runner-$c", isolation: "gvisor", system: "linux/arm64", host: false, version: "0", environments: true } }
 
 /// A build whose pipeline file is read.
 priv fn planned_build(p: Pipeline, t: Token) -> Build needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let n = start(p, Start { branch: "main", source: "web" })?
-    let w = claim(t, ask("a"))? ?? fail bl.Fail.NotFound
+    let w = claim(t, ask("a"), SEALING)? ?? fail bl.Fail.NotFound
     let j = job(w.job)? ?? fail bl.Fail.NotFound
     planned(j, yard.core.Planned { commit: std.text.repeat("1", 40), message: "First", author: "Ada", file: FILE })?
     finish(j, yard.core.Finished { result: "passed" })?
@@ -68,15 +68,15 @@ test "steps run in order, and never more than the limit" {
         let (p, t) = ready()?
         let b = planned_build(p, t)?
         assert states(b)? == "passed queued waiting queued"
-        let one = got(claim(t, ask("b"))?)?
+        let one = got(claim(t, ask("b"), SEALING)?)?
         // The same claim gets the same job, so a lost answer loses nothing.
-        assert got(claim(t, ask("b"))?)?.job == one.job
-        let two = got(claim(t, ask("c"))?)?
-        assert one.job != two.job && claim(t, ask("d"))?.is_none()
+        assert got(claim(t, ask("b"), SEALING)?)?.job == one.job
+        let two = got(claim(t, ask("c"), SEALING)?)?
+        assert one.job != two.job && claim(t, ask("d"), SEALING)?.is_none()
         finish(got(job(one.job)?)?, yard.core.Finished { result: "passed" })?
         assert states(b)? == "passed passed queued running"
         finish(got(job(two.job)?)?, yard.core.Finished { result: "passed" })?
-        let last = got(claim(t, ask("d"))?)?
+        let last = got(claim(t, ask("d"), SEALING)?)?
         finish(got(job(last.job)?)?, yard.core.Finished { result: "passed" })?
         assert build_of(b.id)?.state == "passed"
     }
@@ -86,7 +86,7 @@ test "a runner cannot store something that Git would take for an option" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, t) = ready()?
         let _ = start(p, Start { branch: "main", source: "web" })?
-        let w = got(claim(t, ask("a"))?)?
+        let w = got(claim(t, ask("a"), SEALING)?)?
         let j = got(job(w.job)?)?
         let bad = yard.core.Planned { commit: "--upload-pack=touch${std.text.repeat("x", 21)}", message: "", author: "", file: FILE }
         assert bad.commit.len() == 40
@@ -98,7 +98,7 @@ test "a failed step skips what waits for it, and cancel ends the rest" {
     provide { World } {
         let (p, t) = ready()?
         let b = planned_build(p, t)?
-        let one = got(claim(t, ask("b"))?)?
+        let one = got(claim(t, ask("b"), SEALING)?)?
         finish(got(job(one.job)?)?, yard.core.Finished { result: "failed", code: "exit", happened: "It ended.", advice: "Correct it." })?
         assert states(b)? == "passed failed skipped queued"
         cancel(build_of(b.id)?)?
@@ -112,7 +112,7 @@ test "only the runner with the lease can change a job" {
         let (p, t) = ready()?
         let b = planned_build(p, t)?
         let key = add_token("other", "default")?
-        let one = got(claim(t, ask("b"))?)?
+        let one = got(claim(t, ask("b"), SEALING)?)?
         assert beat(one.job, key, std.text.repeat("b", 64)) == 200
         assert beat(one.job, key, std.text.repeat("c", 64)) == 409
         assert states(b)? == "passed running waiting queued"
@@ -162,5 +162,165 @@ test "webhook secrets are encrypted, and only for their place and key" {
         let _ = change("UPDATE pipelines SET hook = ?", [sql.text(std.text.repeat("b", 64))])?
         assert fits(SEALING)?
         assert hook_secret(SEALING, got(pipeline("blood-rush")?)?)? == std.text.repeat("b", 64)
+    }
+}
+
+// ── Environments and approvals ──
+
+priv const SECRET: str = "hunter2-hunter2"
+priv const DEPLOY: str = "concurrency: 2\nimage: alpine\nsteps:\n  - key: deploy\n    run: ./deploy\n    environment: production\n    secrets: [TOKEN]\n    depends_on: []\n  - key: smoke\n    run: ./smoke\n    environment: production\n    depends_on: [deploy]\n"
+
+priv fn production(p: Pipeline, approval: i64, queue: str = "") -> Environment needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    save_environment(Environment { id: 0, pipeline_id: p.id, name: "production", url: "https://example.com", branches: "main release/*", approval, queue: queue.clone(), isolation: "container" }, "ada")?
+    let x = got(environment(p.id, "production")?)?
+    set_variable(SEALING, x, "TOKEN", SECRET, true, "ada")?
+    set_variable(SEALING, x, "REGION", "fra", false, "ada")?
+    x
+}
+
+/// A build of a branch with this pipeline file, planned.
+priv fn planned_with(p: Pipeline, t: Token, file: str, branch: str, c: str) -> Build needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let n = start(p, Start { branch: branch.clone(), source: "web" })?
+    let w = got(claim(t, ask(c), SEALING)?)?
+    let j = got(job(w.job)?)?
+    planned(j, yard.core.Planned { commit: std.text.repeat("1", 40), message: "First", author: "Ada", file: file.clone() })?
+    finish(j, yard.core.Finished { result: "passed" })?
+    got(build(p.id, n)?)?
+}
+
+priv fn step_of(b: Build, key: str) -> Job needs { sql.Db, bl.Log } fails { bl.Fail } { for j in jobs(b.id)? { if j.step == key { return j.clone() } }; fail bl.Fail.NotFound }
+priv fn approve(b: Build, key: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } { let j = step_of(b, key)?; decide(j, spec_hash(b, j)?, true, "ada", "")? }
+
+test "a step of an environment waits for a person, and only the steps that name a secret get it" {
+    provide { World } {
+        let (p, t) = ready()?
+        let _ = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        assert states(b)? == "passed blocked waiting" && got(build(p.id, b.number)?)?.state == "blocked"
+        assert claim(t, ask("b"), SEALING)?.is_none()
+        approve(b, "deploy")?
+        // A runner that does not know environments gets nothing of them.
+        assert claim(t, yard.core.ClaimAsk { environments: false, ..ask("b") }, SEALING)?.is_none()
+        let w = got(claim(t, ask("b"), SEALING)?)?
+        assert w.environment == "production" && w.secrets.len() == 1 && w.secrets[0].value == SECRET && w.variables.len() == 1 && w.variables[0].value == "fra"
+        finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        // Each step has its own approval.
+        assert states(b)? == "passed passed blocked"
+        approve(b, "smoke")?
+        let two = got(claim(t, ask("c"), SEALING)?)?
+        assert two.secrets.len() == 0 && two.variables.len() == 1
+        finish(got(job(two.job)?)?, yard.core.Finished { result: "passed" })?
+        assert got(build(p.id, b.number)?)?.state == "passed"
+        // Neither the database nor the list of changes has the value.
+        for v in variables(got(environment(p.id, "production")?)?.id)? { assert !v.sealed.contains(SECRET) && (v.secret == 0 || shown_value(SEALING, v)?.is_none()) }
+        for n in notes(50)? { assert !n.what.contains(SECRET) }
+    }
+}
+
+test "an approval is only for what the person saw" {
+    provide { World } {
+        let (p, t) = ready()?
+        let x = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        let j = step_of(b, "deploy")?
+        let seen = spec_hash(b, j)?
+        set_variable(SEALING, x, "REGION", "ams", false, "eve")?
+        assert (try decide(j, seen, true, "ada", "")) is .Err(.Conflict)
+        approve(b, "deploy")?
+        // A change after the approval stops the step before a runner gets it.
+        set_variable(SEALING, x, "TOKEN", "another-secret", true, "eve")?
+        assert claim(t, ask("b"), SEALING)?.is_none()
+        assert states(b)? == "passed failed skipped" && step_of(b, "deploy")?.reason == "environment_denied"
+    }
+}
+
+test "a rejected, old or forgotten approval ends the step" {
+    provide { World } {
+        let (p, t) = ready()?
+        let x = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        let j = step_of(b, "deploy")?
+        decide(j, spec_hash(b, j)?, false, "ada", "Not on a Friday")?
+        assert states(b)? == "passed canceled skipped" && got(build(p.id, b.number)?)?.state == "canceled"
+        assert (try decide(j, spec_hash(b, j)?, true, "ada", "")) is .Err(.Conflict)
+        // The newer build starts to deploy, so the older one cannot any more.
+        let old = planned_with(p, t, DEPLOY, "main", "b")?
+        let new = planned_with(p, t, DEPLOY, "main", "c")?
+        approve(new, "deploy")?
+        let w = got(claim(t, ask("d"), SEALING)?)?
+        assert step_of(old, "deploy")?.reason == "superseded" && (try approve(old, "deploy")) is .Err(_)
+        assert (try remove_environment(x, "ada")) is .Err(.Conflict)
+        finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 8 * 86_400 * 1_000_000_000 })
+        tidy("/d")?
+        assert step_of(new, "smoke")?.reason == "approval_expired"
+        remove_environment(x, "ada")?
+    }
+}
+
+test "the branch, the queue and the name of an environment are checked" {
+    provide { World } {
+        let (p, t) = ready()?
+        // An environment that does not exist is a failure, and not a step without rules.
+        let none = planned_with(p, t, DEPLOY, "main", "a")?
+        assert step_of(none, "deploy")?.reason == "environment_denied"
+        let _ = production(p, 0, "deploy")?
+        let feature = planned_with(p, t, DEPLOY, "feature", "b")?
+        assert states(feature)? == "passed skipped skipped"
+        // Its jobs are only for its own queue, and nothing else can use that queue.
+        let b = planned_with(p, t, DEPLOY, "main", "c")?
+        assert states(b)? == "passed queued waiting" && claim(t, ask("d"), SEALING)?.is_none()
+        let thief = planned_with(p, t, "image: alpine\nsteps:\n  - key: steal\n    run: env\n    queue: deploy\n", "main", "e")?
+        assert step_of(thief, "steal")?.reason == "environment_denied"
+        let host = planned_with(p, t, "steps:\n  - key: steal\n    run: env\n    sandbox: host\n    environment: production\n", "main", "f")?
+        assert step_of(host, "steal")?.reason == "environment_denied"
+        assert (try add_pipeline("Other", "https://example.com/b.git", "main", "deploy", SEALING)) is .Err(_)
+    }
+}
+
+test "a queue that becomes reserved after planning is closed for steps without the environment" {
+    provide { World } {
+        let (p, t) = ready()?
+        let _ = add_token("deploy", "deploy")?
+        let b = planned_with(p, t, "image: alpine\nsteps:\n  - key: steal\n    run: env\n    queue: deploy\n", "main", "a")?
+        let _ = production(p, 0, "deploy")?
+        let other = t.clone()
+        for x in tokens()? { if x.queue == "deploy" { other = x.clone() } }
+        assert claim(other, ask("b"), SEALING)?.is_none() && step_of(b, "steal")?.reason == "environment_denied"
+    }
+}
+
+test "one step at a time runs in an environment" {
+    provide { World } {
+        let (p, t) = ready()?
+        let _ = production(p, 0)?
+        let b = planned_with(p, t, "concurrency: 2\nimage: alpine\nsteps:\n  - key: one\n    run: a\n    environment: production\n    depends_on: []\n  - key: two\n    run: b\n    environment: production\n    depends_on: []\n", "main", "a")?
+        let w = got(claim(t, ask("b"), SEALING)?)?
+        assert claim(t, ask("c"), SEALING)?.is_none()
+        finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        assert claim(t, ask("c"), SEALING)?.is_some() && states(b)? == "passed passed running"
+    }
+}
+
+test "only a person in a browser can approve, and pages never show a secret" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, t) = ready()?
+        set_account("ada", KEY)?
+        let _ = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        let j = step_of(b, "deploy")?
+        let key = log_in("ada", KEY, "")?
+        let at = "/p/blood-rush/${b.number}/decide"
+        let body = "job=${j.id}&decision=approve&spec=${spec_hash(b, j)?}"
+        let token = add_token("other", "default")?
+        assert bl.Web.respond(bl.Req.post(at, body.clone()).with_header("host", HOST).with_header("content-type", "application/x-www-form-urlencoded").with_header("authorization", "Bearer $token")).status != 200
+        assert post(at, body, "").status != 200 && post(at, body, key).status == 403
+        assert step_of(b, "deploy")?.state == "blocked"
+        let page = get("/p/blood-rush/${b.number}", key).body
+        assert page.contains("Run ") && page.contains("TOKEN") && page.contains("REGION=fra") && !page.contains(SECRET)
+        let env = get("/p/blood-rush/environments/production", key)
+        assert env.status == 200 && env.body.contains("<small>Secret</small>") && !env.body.contains(SECRET)
+        assert get("/p/blood-rush/environments/new", key).status == 200 && get("/p/blood-rush/environments/none", key).status == 404
+        assert get("/settings", key).body.contains("Set the secret TOKEN of production")
     }
 }

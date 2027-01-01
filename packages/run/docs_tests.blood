@@ -28,7 +28,7 @@ test "every failure code in the docs exists" {
     let text = provide { std.sys.Host } { page() }
     let step = yard.core.parse("image: a\nsteps:\n  - {key: a, run: x}\n")?.steps[0].clone()
     let missing: Vec<str> = []
-    for c in [yard.core.cause_of(1, false, step), yard.core.cause_of(127, false, step), yard.core.cause_of(139, false, step), yard.core.cause_of(137, true, step), .Timeout { minutes: 1 }, .DiskLimit { used_mib: 1, limit_mib: 1 }, .LogTooLong { limit_mib: 1 }, .OutputMissing { path: "" }, .SecretMissing { name: "" }, .ImagePull { image: "", said: "" }, .SandboxStart { said: "" }, .SandboxDenied { said: "" }, .ConfigMissing { path: "" }, .ConfigInvalid { said: "" }, .NoRunner { queue: "" }] {
+    for c in [yard.core.cause_of(1, false, step), yard.core.cause_of(127, false, step), yard.core.cause_of(139, false, step), yard.core.cause_of(137, true, step), .Timeout { minutes: 1 }, .DiskLimit { used_mib: 1, limit_mib: 1 }, .LogTooLong { limit_mib: 1 }, .OutputMissing { path: "" }, .SecretMissing { name: "" }, .EnvironmentDenied { said: "" }, .DefinitionChanged { commit: "" }, .ImagePull { image: "", said: "" }, .SandboxStart { said: "" }, .SandboxDenied { said: "" }, .ConfigMissing { path: "" }, .ConfigInvalid { said: "" }, .NoRunner { queue: "" }] {
         if !text.contains("| `${c.words().code}` |") { missing.push(c.words().code.clone()) }
     }
     assert missing == []
