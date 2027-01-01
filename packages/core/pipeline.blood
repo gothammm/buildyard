@@ -41,6 +41,11 @@ pub struct Step {
     pub run_line: u64
 }
 
+/// Stands for a step that cannot be read any more. It runs nothing.
+pub fn Step.unknown(key: str) -> Step {
+    Step { key: key.clone(), label: key.clone(), run: [], image: .None, depends_on: [], env: [], soft_fail: false, branches: [], environment: .None, secrets: [], needs_approval: false, queue: .None, system: .None, timeout_minutes: 1, memory_mib: 0, disk_mib: 0, cpus: 1, network: false, on_host: false, min_isolation: .Gvisor, outputs: [], cache: [], line: 0, run_line: 0 }
+}
+
 pub struct Pipeline { pub concurrency: u64, pub steps: Vec<Step> }
 
 /// One mistake in the pipeline file. `line` counts from 1; 0 if not known.

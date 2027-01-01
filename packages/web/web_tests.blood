@@ -244,6 +244,21 @@ test "the files of the pages are small, and a browser without gzip gets them too
     }
 }
 
+test "a build whose stored pipeline file cannot be read any more is shown, and its open steps end with the reason" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, t) = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        let page = log_in("ada", KEY, "")?
+        let b = planned_with(p, t, "concurrency: 2\nimage: alpine\nsteps:\n  - key: one\n    run: a\n    depends_on: []\n  - key: two\n    run: b\n    depends_on: [one]\n", "main", "a")?
+        let _ = change("UPDATE builds SET definition = 'steps: 1' WHERE id = ?", [sql.int(b.id)])?
+        for at in ["", "?step=one", "?step=two"] { assert get("/p/${p.slug}/${b.number}$at", page).status == 200 }
+        // The second has its turn with the next question of a runner.
+        assert claim(t, ask("b"), SEALING)?.is_none() && claim(t, ask("b"), SEALING)?.is_none()
+        assert step_of(b, "one")?.reason == "config_invalid" && step_of(b, "two")?.reason == "config_invalid" && got(build(p.id, b.number)?)?.state == "failed"
+        for at in ["", "?step=one", "?step=two"] { assert get("/p/${p.slug}/${b.number}$at", page).status == 200 }
+    }
+}
+
 test "a webhook needs its signature and starts one build for each delivery" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, _) = ready()?

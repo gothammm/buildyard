@@ -19,7 +19,13 @@ priv fn state_of(j: Job, steps: Vec<yard.core.Step>) -> yard.core.State {
     }
 }
 
-priv fn steps_of(b: Build) -> Vec<yard.core.Step> { if b.definition == "" { [] } else { match try yard.core.parse(b.definition) { .Ok(p) => p.steps.clone(), .Err(_) => [] } } }
+/// The steps of the jobs. A file that an older version stored may not be readable any more: then each job has a step without anything,
+/// so that the build can still be shown, and `refusal` ends what has not started.
+priv fn steps_of(b: Build, all: Vec<Job>) -> Vec<yard.core.Step> {
+    if b.definition == "" { return [] }
+    if (try yard.core.parse(b.definition)) is .Ok(p) { return p.steps.clone() }
+    [yard.core.Step.unknown(j.step) for j in all if j.place >= 0]
+}
 
 /// Tells open pages that something of this build changed.
 priv fn tell(build_id: i64) needs { bl.Live } { let _ = bl.Live.send("build-$build_id", "state", "{}"); let _ = bl.Live.send("all", "state", "{}") }
@@ -27,9 +33,9 @@ priv fn tell(build_id: i64) needs { bl.Live } { let _ = bl.Live.send("build-$bui
 /// Moves the jobs of a build on as far as possible, and says how the build is.
 pub fn settle(build_id: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let b = build_of(build_id)?
-    let steps = steps_of(b)
     let now = now_ms()
     let all = jobs(build_id)?
+    let steps = steps_of(b, all)
     let asked = b.cancel_ms > 0
     let states: Vec<yard.core.State> = []
     let mine: Vec<Job> = []
@@ -146,7 +152,9 @@ pub fn bye(t: Token, name: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock }
 
 /// Why a queued step must not start after all. Everything that was checked before is checked again here, the last place before it runs.
 priv fn refusal(b: Build, j: Job, key: str) -> Option<yard.core.Cause> needs { sql.Db, bl.Log } fails { bl.Fail } {
-    let step = steps_of(b)[j.place.to_u64()].clone()
+    let parsed = try yard.core.parse(b.definition)
+    let .Ok(pipe) = parsed else { return .Some(.ConfigInvalid { said: "This version of Buildyard cannot read the pipeline file that the build began with." }) }
+    let step = pipe.steps[j.place.to_u64()].clone()
     if (step.environment.is_some() && j.environment_id == 0) || ((step.needs_approval || j.approval == 1) && j.decided_ms == 0) { return .Some(.EnvironmentDenied { said: "The step has no approval or no environment." }) }
     if j.approval == 1 {
         let now_is = spec_hash(b, j) catch { _ => "" }
@@ -182,7 +190,7 @@ priv fn supersede(j: Job, now: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clo
 priv fn with_secrets(key: str, j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { bl.Fail } {
     let w = work(j)?
     if j.environment_id == 0 { return w }
-    let got = given_to(key, j.environment_id, steps_of(build_of(j.build_id)?)[j.place.to_u64()])?
+    let got = given_to(key, j.environment_id, steps_of(build_of(j.build_id)?, jobs(j.build_id)?)[j.place.to_u64()])?
     yard.core.ClaimAnswer { environment: j.environment.clone(), variables: got.0.clone(), secrets: got.1.clone(), ..w }
 }
 
@@ -191,8 +199,9 @@ priv fn work(j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { b
     let p = pipeline_of(b.pipeline_id)?
     let needs_: Vec<i64> = []
     if j.place >= 0 {
-        let steps = steps_of(b)
-        for other in jobs(b.id)? { if other.place >= 0 && steps[j.place.to_u64()].depends_on.contains(other.place.to_u64()) && other.out_bytes > 0 && other.state == "passed" { needs_.push(other.id) } }
+        let all = jobs(b.id)?
+        let steps = steps_of(b, all)
+        for other in all { if other.place >= 0 && steps[j.place.to_u64()].depends_on.contains(other.place.to_u64()) && other.out_bytes > 0 && other.state == "passed" { needs_.push(other.id) } }
     }
     yard.core.ClaimAnswer { job: j.id, kind: if j.place == PLAN { "plan" } else { "command" }, place: j.place, project: p.slug.clone(), number: b.number, repo: p.repo.clone(), branch: b.branch.clone(), default_branch: p.default_branch.clone(), commit: b.commit_sha.clone(), path: p.path.clone(), definition: b.definition.clone(), needs: needs_ }
 }

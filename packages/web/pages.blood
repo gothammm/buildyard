@@ -240,7 +240,7 @@ priv fn failure(p: Pipeline, j: Job, steps: Vec<yard.core.Step>) -> str {
 pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: str, key: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Fs } fails { bl.Fail } {
     let now = now_ms()
     let all = jobs(b.id)?
-    let steps = steps_of(b)
+    let steps = steps_of(b, all)
     let chosen = all[0].clone()
     if step != "" {
         let found = false
