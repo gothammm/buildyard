@@ -57,7 +57,9 @@ pub fn page(s: Shell, body: str) -> str {
     let nav = ""
     for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
     let bar = if s.name == "" { "" } else { "<header class=\"bar\"><a class=\"home\" href=\"/\">$LOGO<b>Buildyard</b></a><nav>$nav</nav><span class=\"me\">${e(s.name)}</span></header>" }
-    "<!doctype html><html lang=\"en\"${if s.theme == "" { "" } else { " data-theme=\"${s.theme}\"" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${e(s.title)} · Buildyard</title><link rel=\"icon\" href=\"/files/icon.svg\"><link rel=\"preload\" href=\"/files/head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"/files/style.css?v=${version()}\"><script type=\"module\" src=\"/files/start.js?v=${version()}\"></script></head><body>$bar<main${if s.live == "" { "" } else { " data-live=\"${e(s.live)}\"" }}>$body</main>${loading("Loading")}</body></html>"
+    // The same page again cross-fades, and another one comes in: the browser tells them apart by this name.
+    let called = "page-${slug_of(s.title)}"
+    "<!doctype html><html lang=\"en\"${if s.theme == "" { "" } else { " data-theme=\"${s.theme}\"" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${e(s.title)} · Buildyard</title><link rel=\"icon\" href=\"/files/icon.svg\"><link rel=\"preload\" href=\"/files/head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"/files/style.css?v=${version()}\"><script type=\"module\" src=\"/files/start.js?v=${version()}\"></script></head><body>$bar<main style=\"view-transition-name:$called\"${if s.live == "" { "" } else { " data-live=\"${e(s.live)}\"" }}>$body</main>${loading("Loading")}</body></html>"
 }
 
 /// A button that shows what it does while it works, in the same space.

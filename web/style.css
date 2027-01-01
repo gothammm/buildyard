@@ -30,7 +30,7 @@ svg { display: block; flex: none }
 .home { display: flex; align-items: center; gap: 12px } .home b { font: 24px/24px Head, sans-serif }
 .bar nav { display: flex; gap: 24px; flex: 1; height: 62px }
 .bar nav a { display: flex; align-items: center; padding-top: 2px; border-block: 4px solid transparent; font: 20px/24px Head, sans-serif; color: var(--muted) }
-.bar nav a[aria-current], .bar nav a:hover { color: var(--ink) } .bar nav a[aria-current] { border-bottom-color: var(--accent) }
+.bar nav a[aria-current], .bar nav a:hover { color: var(--ink) } .bar nav a { position: relative } .bar nav a[aria-current]::after { content: ""; position: absolute; inset: auto 0 -4px; height: 4px; background: var(--accent); view-transition-name: here }
 .me { color: var(--muted) }
 main { display: flex; flex-direction: column; gap: 24px; max-width: 1280px; margin: 0 auto; padding: 24px 32px 32px }
 .title { display: flex; align-items: center; gap: 16px } h1 { flex: 1; min-width: 0; font: 36px/40px Head, sans-serif; overflow-wrap: anywhere }
@@ -87,4 +87,15 @@ s { text-decoration: none } .b { font-weight: 600 } .dim { color: var(--muted) }
   .pipes { width: auto !important; height: auto !important; display: grid; gap: 8px } .pipes > svg { display: none } .card { position: static; width: auto }
   .start { flex-direction: column; align-items: stretch } .start label { width: auto } .box h2 { padding: 0 16px } .said, dl { padding-left: 16px; padding-right: 16px } .rows i { width: 48px } .rows div { gap: 12px } .form { padding: 16px }
 }
+/* From page to page. The bar stays, its line moves to the new place, the old page goes and the new one rises. */
+@view-transition { navigation: auto }
+.bar { view-transition-name: bar } main { view-transition-class: page }
+::view-transition-group(*) { animation-duration: .25s; animation-timing-function: cubic-bezier(.65, 0, .35, 1) }
+::view-transition-old(*), ::view-transition-new(*) { animation-duration: .2s; animation-timing-function: ease-in-out }
+::view-transition-old(bar), ::view-transition-new(bar), ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .1s }
+::view-transition-old(.page):only-child { animation: page-out .09s ease-out both }
+::view-transition-old(here) { display: none } ::view-transition-new(here) { animation: none }
+::view-transition-new(.page):only-child { animation: page-in .26s .09s cubic-bezier(.2, .8, .3, 1) both }
+@keyframes page-out { to { opacity: 0 } } @keyframes page-in { from { opacity: 0; transform: translateY(12px) } }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none } }
 @media (prefers-reduced-motion: reduce) { .icon.running path, .icon.canceling path { animation: breathe 2s infinite } .icon:is(.running, .canceling) path:nth-child(n) { animation-name: breathe } button, .button { transition: none } }
