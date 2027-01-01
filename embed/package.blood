@@ -1,0 +1,2 @@
+/// Writes the files of `web/` into `packages/web/assets.blood`, so that the program is a single file. `build.sh` runs it.
+Package { name: "embed", entry: "embed.main" }

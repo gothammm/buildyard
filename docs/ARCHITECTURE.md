@@ -1,6 +1,6 @@
 # Architecture
 
-Status: design agreed by three reviews (control plane, execution, security). Built: `run`, `validate` and `cache clear`, see Milestones. Target: Blood 0.0.28, Bloodline 0.22, SQLite, MIT.
+Status: design agreed by three reviews (control plane, execution, security). Built: milestones 1 and 2, see Milestones. Target: Blood 0.0.28, Bloodline 0.22, SQLite, MIT.
 
 Buildyard is a self-hosted CI/CD tool. A server schedules builds, runners execute each step in a sandbox, and AI agents can fix failed and slow builds through MCP. People approve what must not happen without them.
 
@@ -13,11 +13,12 @@ One executable. All clients use the same HTTP JSON API.
 | Command | Function |
 |---|---|
 | `buildyard run [STEP...]` | Runs the pipeline of this folder in sandboxes. No server, login or database. Includes uncommitted changes; `--clean` uses a fresh clone of HEAD. Exit status: 0 passed, 1 failed, 2 invalid pipeline, 130 interrupted |
-| `buildyard local` | Server and one runner on 127.0.0.1 |
-| `buildyard serve` | Server alone, never runs a step. `--host --port --data` |
-| `buildyard runner` | Connects to a server and runs its jobs. `--server --token-file --queue --spawn N --min-isolation --max-memory --max-cpus --images --allow` |
+| `buildyard local` | Server and two runners on 127.0.0.1. Repositories can also be folders of this computer. Without users it makes `admin` and prints the password |
+| `buildyard serve` | Server alone. `--listen --port --url --data`, and `--runners N` to start runners with it |
+| `buildyard runner` | Connects to a server and runs its jobs, one at a time. `--server --name --home --allow-host`, the token in `BUILDYARD_TOKEN`. The queue belongs to the token. Later: `--min-isolation --max-memory --max-cpus --images` |
+| `buildyard user add NAME` | Adds a person or changes their password. Makes one and prints it, or reads it with `--stdin` |
 | `buildyard start [--branch]` | Starts a build on a server from a pushed branch |
-| `validate`, `login`, `logout`, `user add`, `builds`, `build`, `logs`, `cancel`, `rebuild`, `problems`, `stats`, `backup`, `update`, `mcp` | Clients and administration; `--json` on those that print data |
+| `validate`, `login`, `logout`, `builds`, `build`, `logs`, `cancel`, `rebuild`, `problems`, `stats`, `backup`, `update`, `mcp` | Clients and administration; `--json` on those that print data |
 
 ## Deployment
 
@@ -135,7 +136,7 @@ Events (`problem.opened`, `approval.requested`, `build.finished`) go over SSE an
 ## Server
 
 - One process with `bl.server.serve_live_on`. One handler runs at a time, so handlers are short and make no outgoing calls.
-- A housekeeper thread runs every 5 s: expired leases, step timeouts, approvals, claims, retention.
+- Housekeeping runs with a request, at most every 5 s: expired leases, old sessions and log files. Runners ask often enough for that, and no second thread writes to the database.
 - `advance(jobs, depends, cancel) -> changes` and `claimable(queued, running, limit, busy_environments)` are pure functions. The server and `buildyard run` use the same ones.
 - `bl.jobs` is not used for CI jobs: it runs handlers in its own process and retries after a crash.
 - The server never clones. The first job of a build is a `plan` job: the runner clones and posts the file, the server parses it. It receives no secrets.
@@ -166,11 +167,11 @@ Final states never change. A job is claimed at most once and never runs again by
 
 Bearer token with scope `runner:<queue>`. Job routes also need `x-lease`.
 
-1. `GET /api/runner/events` (SSE) wakes the runner when its queue has work; it also claims right after each job and every 30 s.
+1. The runner claims right after each job, and every second when it has none. A wake-up by SSE can replace this when there are many runners.
 2. `POST /api/runner/claim {claim, name, queue, isolation, systems, host}`: 204, or a job. A job goes only to a runner that lists its system, and a host step only to one that allows it. `claim` is 32 random bytes made by the runner and stored as SHA-256. Repeating it returns the same job.
-3. `PUT .../jobs/{id}/log?offset=N` with gzip chunks. `offset` counts stored, compressed bytes; headers give raw bytes and lines. A retry sends the same bytes: an offset already stored is a 200, a gap a 409. `POST .../heartbeat` every 10 s. Both renew the lease of 60 s and answer `{cancel}`.
-4. `POST .../pipeline {commit, message, author, file}`, only for `plan`. Without a commit in the build, the runner resolves the head of the branch; the server stores it once and all later jobs use it. Outputs go up and down in parts of at most 1 MiB, by offset. The housekeeper checks size and SHA-256 before the job can pass.
-5. `POST .../finish` with facts: exit status, signal, out of memory, phase, times, the failed command and its line, and the offset and text of the log line that looks like an error. An identical repeat is a 200.
+3. `PUT .../jobs/{id}/log?at=N&lines=&raw=` with gzip chunks of whole lines. `at` counts stored, compressed bytes. A retry sends the same bytes: an offset already stored is a 200, a gap a 409. `POST .../beat` every 10 s. Both renew the lease of 60 s and answer `{cancel}`.
+4. `POST .../plan {commit, message, author, file}`, only for `plan`. Without a commit in the build, the runner resolves the head of the branch; the server stores it once and all later jobs use it. Outputs are one tar.gz for each job, at most 50 MiB, and go up and down in parts of at most 512 KiB, by offset.
+5. `POST .../finish` with the result, the cause in words from `yard.core`, the times, the failed command, and the number of the log line that looks like an error.
 
 Each write is guarded by the lease and by `state = 'running'`. A 409 tells the runner to end the step.
 
@@ -266,8 +267,8 @@ For `exit`, the job stores the command that failed, its line in the pipeline fil
 ## Logs
 
 - The step writes to a spool file on the runner, so a slow network never slows the step. The runner masks secrets and sends gzip chunks of up to 256 KiB or 500 ms.
-- The server appends chunks as they come, with an index of byte offset and first line. It passes them to the browser without opening them.
-- SSE only says `{job, bytes, lines}`. Viewers fetch by line, from the end first. The page draws visible rows only, so length does not matter. A read returns several whole chunks, up to 256 KiB, which the page opens with `DecompressionStream`.
+- The server appends chunks as they come, with an index of byte offset and first line. One file for each job, so the download is that file.
+- SSE only says that there is more. Viewers fetch rows by line with `/jobs/{id}/rows?from=&many=`; the server opens only the chunks that hold them. The page draws visible rows only, so length does not matter.
 - Limit for each job: 64 MiB of raw text, the first 60 and the last 4, because errors are at the end. Total: 500 MiB on a 1 GB volume, oldest first. Rows stay 90 days for reports.
 
 ## Metrics
@@ -283,7 +284,7 @@ Reports come from SQL, with nearest-rank median and 95th percentile: pipeline, s
 
 ## Schema
 
-Users, sessions and tokens are the tables of `bl.auth`. Times are milliseconds.
+This is the plan for all milestones. What exists is in `packages/web/schema.blood`; users, sessions and runner tokens are tables of Buildyard. Times are milliseconds.
 
 ```sql
 CREATE TABLE pipelines (
@@ -393,7 +394,7 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 
 ## Security
 
-- **Passwords:** new `passwords.blood` in `bl.auth`, which must also accept zero OAuth providers. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited per address and overall. The first user is made with `buildyard user add`, never on an open page.
+- **Passwords:** `packages/web/accounts.blood`. Argon2id, 19 MiB, t=2, p=1, one at a time. Login is limited per address and overall. The first user is made with `buildyard user add`, never on an open page.
 - **Authorization:** every user is an administrator. Token scopes: `read`, `build`, `runner:<queue>`; there is no administrator token. Changes to users, tokens, pipelines, environments, secrets and outgoing webhooks require a browser session and a CSRF token, or `buildyard user add` on the server machine. `bl.auth.require_scope` accepts a browser session for any scope, so `/mcp` and runner routes require a Bearer token first. Approval and administration routes do the opposite and refuse every Bearer token.
 - **Secrets:** AES-256-GCM with a new nonce for each write; purpose, pipeline, environment and name as additional data; `BUILDYARD_KEY` outside the database. Values are write-only and sent only with the claim of a step that names them.
 - **Masking:** exact values, also across chunks. This prevents accidents, not intent.
@@ -415,7 +416,7 @@ Bearer token only, same functions as the API.
 ## Milestones
 
 1. **Built:** `run`, `validate`, `cache clear`: parser, scheduler, sandboxes, caches, outputs, limits, failures, logs.
-2. `serve`, `runner`, `local`: login, webhooks, log streaming, build pages.
+2. **Built:** `serve`, `runner`, `local`, `user add`: login, webhooks, log streaming, build pages.
 3. Environments, approvals, deployments, reports, OpenTelemetry.
 4. MCP, problems, events, installer, `update`.
 

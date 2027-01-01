@@ -1,0 +1,58 @@
+/// What a runner and the server say to each other, as JSON.
+namespace yard.core
+
+@derive(std.Json)
+pub struct ClaimAsk {
+    /// 64 hex digits that the runner made. The same ones get the same job again, and they are the lease of it.
+    pub claim: str
+    pub name: str
+    /// `none`, `container` or `gvisor`.
+    pub isolation: str
+    /// Such as `linux/arm64`.
+    pub system: str
+    pub host: bool
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ClaimAnswer {
+    pub job: i64
+    /// `plan` reads the pipeline file, `command` runs the step at `place`.
+    pub kind: str
+    pub place: i64
+    pub project: str
+    pub number: i64
+    pub repo: str
+    pub branch: str
+    pub default_branch: str
+    /// Empty until the plan job has found it.
+    pub commit: str
+    pub path: str
+    pub definition: str
+    /// The jobs whose outputs the step gets.
+    pub needs: Vec<i64>
+}
+
+/// The answer to every message about a job.
+@derive(std.Json)
+pub struct Going { pub cancel: bool }
+
+@derive(std.Json)
+pub struct Planned { pub commit: str, pub message: str, pub author: str, pub file: str }
+
+@derive(std.Json)
+pub struct Finished {
+    /// `passed`, `failed` or `canceled`.
+    pub result: str
+    pub code: str = ""
+    pub happened: str = ""
+    pub advice: str = ""
+    pub command: str = ""
+    pub error_line: i64 = 0
+    pub prepare_ms: i64 = 0
+    pub run_ms: i64 = 0
+}
+
+/// The address of a build that was just started.
+@derive(std.Json)
+pub struct Started { pub url: str }

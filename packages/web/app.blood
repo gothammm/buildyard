@@ -1,0 +1,260 @@
+/// The routes. Pages need a session, and changes its CSRF token as well. Runners use a Bearer token, which opens no page.
+namespace yard.web
+
+@derive(Copy, Eq)
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish }
+
+priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
+    .get("/", .Home)
+    .get("/login", .Login)
+    .post("/login", .DoLogin)
+    .post("/logout", .Logout)
+    .get("/new", .New)
+    .post("/new", .DoNew)
+    .get("/p/{slug}", .Pipe)
+    .post("/p/{slug}/start", .Start)
+    .get("/p/{slug}/{number}", .Show)
+    .post("/p/{slug}/{number}/cancel", .Cancel)
+    .post("/p/{slug}/{number}/rebuild", .Rebuild)
+    .get("/jobs/{id}/log", .Log)
+    .get("/jobs/{id}/rows", .Rows)
+    .get("/runners", .Runners)
+    .post("/tokens", .AddToken)
+    .post("/tokens/{id}/remove", .RemoveToken)
+    .get("/settings", .Settings)
+    .post("/password", .Password)
+    .post("/theme", .Theme)
+    .get("/events", .Events)
+    .get("/files/{name}", .File)
+    .post("/hooks/{slug}", .Hook)
+    .get("/healthz", .Health)
+    .post("/api/runner/claim", .Claim)
+    .post("/api/runner/jobs/{id}/beat", .Beat)
+    .put("/api/runner/jobs/{id}/log", .PutLog)
+    .post("/api/runner/jobs/{id}/plan", .Plan)
+    .put("/api/runner/jobs/{id}/outputs", .PutOut)
+    .get("/api/runner/jobs/{id}/outputs/{from}", .GetOut)
+    .post("/api/runner/jobs/{id}/finish", .Finish)
+
+priv const CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+pub struct Options {
+    /// The folder of the database, logs and outputs.
+    pub data: str
+    /// The address that people see, such as `https://ci.example.com`.
+    pub url: str
+    /// Only this computer uses the server, so a repository can be one of its folders.
+    pub local: bool
+}
+
+pub bundle Uses = { sql.Db, bl.Log, bl.Live, std.sys.Clock, std.sys.Random, std.sys.Fs }
+
+pub layer App(o: Options): bl.Web needs { Uses } {
+    let tidied: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
+
+    fn respond(req: bl.Req) -> bl.Resp {
+        let now = now_ms()
+        if now - tidied.get() > 5_000 {
+            tidied.set(now)
+            tidy(o.data) catch { _ => bl.Log.error("housekeeping did not finish") }
+        }
+        bl.secure_headers(req) { req => answer(o, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+    }
+}
+
+priv fn cookie(o: Options) -> str { if o.url.starts_with("https://") { "__Host-buildyard" } else { "buildyard" } }
+
+priv fn with_cookie(move r: bl.Resp, o: Options, value: str, seconds: i64) -> bl.Resp {
+    r.with_added_header("set-cookie", "${cookie(o)}=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds${if o.url.starts_with("https://") { "; Secure" } else { "" }}")
+}
+
+priv fn to(path: str) -> bl.Resp { bl.Resp.empty(303).with_header("location", path) }
+
+priv fn why(f: bl.Fail) -> str {
+    match f {
+        .Validation(all) => if all.is_empty() { "Something is not valid." } else { "The ${all[0].field} ${all[0].message}." }
+        .TooManyRequests => "Too many wrong passwords. Try again in 15 minutes."
+        .Unauthorized => "The name or the password is wrong."
+        .Forbidden => "This page was open for too long. Load it again."
+        _ => "The server could not do it. Try again."
+    }
+}
+
+priv fn answer(o: Options, req: bl.Req) -> bl.Resp needs { Uses } {
+    match try handle(o, req) {
+        .Ok(r) => r.clone()
+        .Err(f) => {
+            // Programs get JSON, people a page.
+            if req.path.starts_with("/api/") || req.path.starts_with("/hooks/") || req.path.starts_with("/jobs/") || req.path == "/events" { return f.to_resp() }
+            if f is .Unauthorized { return to("/login?back=${if req.method == "GET" { req.path.clone() } else { "/" }}") }
+            let (title, text) = match f { .NotFound => ("Not found", "There is nothing at this address."), .Forbidden => ("Not allowed", "This page was open for too long. Go back, load it again and repeat it."), _ => ("It did not work", e(why(f))) }
+            bl.Resp.html(f.status(), problem_page(Shell { title: title.clone(), name: "", here: "" }, title, text))
+        }
+    }
+}
+
+/// A path of this server, and nothing that a browser could take for another one.
+priv fn own_path(s: str) -> str { if s.starts_with("/") && !s.starts_with("//") && !s.contains("\\") && !s.contains("\n") && !s.contains("\r") { s.clone() } else { "/" } }
+
+priv fn number(s: Option<str>) -> i64 fails { bl.Fail } { std.num.parse_i64(s ?? "") ?? fail .NotFound }
+
+/// A field of a form, without the space around it.
+priv fn given(form: bl.Form, name: str) -> str { (form.field(name) ?? "").trim().clone() }
+
+priv fn theme(req: bl.Req) -> str { match req.cookie("theme") ?? "" { "light" => "light", "dark" => "dark", _ => "" } }
+
+priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let (route, req) = ROUTES.resolve(sent)?
+    match route {
+        .Health => return bl.Resp.text(200, "ok")
+        .File => {
+            let .Some(a) = asset(req.param("name") ?? "") else { fail bl.Fail.NotFound }
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(a.1), .Standard) catch { _ => fail bl.Fail.Internal }
+            return bl.Resp.bytes(200, move data, a.0).with_header("cache-control", if a.0 == "application/wasm" { "no-cache" } else { "max-age=31536000, immutable" })
+        }
+        .Login => return bl.Resp.html(200, login_page("", "", own_path(req.query("back") ?? "/")))
+        .DoLogin => {
+            if (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { fail bl.Fail.Forbidden }
+            let form = req.form()?
+            let name = (form.field("name") ?? "").trim().lower()
+            let back = own_path(form.field("back") ?? "/")
+            let key = match try log_in(name, form.field("password") ?? "") {
+                .Ok(k) => k.clone()
+                .Err(f) => return bl.Resp.html(f.status(), login_page(name, why(f), back))
+            }
+            return with_cookie(to(back), o, key, SESSION_DAYS * 86_400)
+        }
+        .Hook => return hook(req)?
+        .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish => return for_runner(o, route, req)?
+        _ => {}
+    }
+    let key = req.cookie(cookie(o)) ?? ""
+    let .Some(me) = person(key)? else { fail bl.Fail.Unauthorized }
+    let session = bl.Session { id: key.clone(), data: "" }
+    let csrf = bl.csrf_token(session)
+    let req = bl.Req { session: .Some(session), ..req }
+    let form = bl.Form { fields: [], files: [] }
+    if !req.is_safe() { form = req.form()?; form.require_csrf(req)? }
+    let shell = Shell { title: "Pipelines", name: me.name.clone(), here: "Pipelines", live: "/events?of=all", theme: theme(req) }
+    let pipe: Option<Pipeline> = if req.param("slug") is .Some(s) { pipeline(s)? } else { .None }
+    match route {
+        .Home => return bl.Resp.html(200, home_page(shell)?)
+        .Logout => { log_out(key)?; return with_cookie(to("/login"), o, "", 0) }
+        .New => return bl.Resp.html(200, new_page(Shell { title: "Add pipeline", live: "", ..shell }, csrf, NewForm {}, o.local))
+        .DoNew => {
+            let f = NewForm { name: given(form, "name"), repo: given(form, "repo"), branch: given(form, "branch"), queue: given(form, "queue") }
+            let wrong = if !is_repo(f.repo, o.local) { "The repository must start with https:// or git@, without a password in it${if o.local { ", or be the full path of a folder" } else { "" }}." } else if slug_of(f.queue) != f.queue || f.queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
+            if wrong == "" {
+                match try add_pipeline(f.name, f.repo, f.branch, f.queue) {
+                    .Ok(p) => return to("/p/${p.slug}")
+                    .Err(x) => wrong = why(x)
+                }
+            }
+            return bl.Resp.html(422, new_page(Shell { title: "Add pipeline", live: "", ..shell }, csrf, NewForm { why: wrong, ..f }, o.local))
+        }
+        .Runners => return bl.Resp.html(200, runners_page(Shell { title: "Runners", here: "Runners", ..shell }, csrf, "", "", o.url)?)
+        .AddToken => {
+            let name = given(form, "name")
+            let queue = given(form, "queue")
+            let wrong = if name == "" || name.len() > 60 { "The name must have 1 to 60 characters." } else if slug_of(queue) != queue || queue == "" { "The queue can have small letters, digits and dashes." } else { "" }
+            let made = if wrong == "" { add_token(name, queue)? } else { "" }
+            return bl.Resp.html(if wrong == "" { 200 } else { 422 }, runners_page(Shell { title: "Runners", here: "Runners", live: "", ..shell }, csrf, made, wrong, o.url)?)
+        }
+        .RemoveToken => { remove_token(number(req.param("id"))?)?; return to("/runners") }
+        .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
+        .Theme => {
+            let t = given(form, "theme")
+            return to("/settings").with_added_header("set-cookie", "theme=${if t == "light" || t == "dark" { t } else { "" }}; Path=/; Max-Age=31536000; SameSite=Lax")
+        }
+        .Password => {
+            let wrong = if !matches(form.field("old") ?? "", me.password) { "the current password is wrong" } else { wrong_account(me.name, form.field("new") ?? "") }
+            if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)) }
+            set_account(me.name, form.field("new") ?? "")?
+            return with_cookie(to("/settings?done=1"), o, log_in(me.name, form.field("new") ?? "")?, SESSION_DAYS * 86_400)
+        }
+        .Events => {
+            let of = req.query("of") ?? ""
+            if of != "all" { let _ = number(.Some(of.clone()))? }
+            return bl.Resp.live(if of == "all" { "all" } else { "build-$of" })
+        }
+        .Log | .Rows => {
+            let .Some(j) = job(number(req.param("id"))?)? else { fail bl.Fail.NotFound }
+            if route == .Rows {
+                let from = std.num.max(number(req.query("from"))?, 1)
+                return bl.Resp.html(200, rows(read_log(o.data, j.id, from, std.num.clamp(number(req.query("many"))?, 1, 1000))?, j.error_line))
+            }
+            // The stored pieces are gzip, one after the other, which is a gzip file again.
+            let all = std.sys.Fs.read(log_path(o.data, j.id)) catch { _ => fail bl.Fail.NotFound }
+            return bl.Resp.bytes(200, move all, "application/gzip").with_header("content-disposition", "attachment; filename=\"${slug_of(j.step)}-${j.id}.log.gz\"")
+        }
+        _ => {}
+    }
+    let .Some(p) = pipe else { fail bl.Fail.NotFound }
+    if route == .Pipe { return bl.Resp.html(200, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "")?) }
+    if route == .Start {
+        let branch = given(form, "branch")
+        if !is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.")?) }
+        return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
+    }
+    let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
+    match route {
+        .Cancel => { cancel(b)?; to("/p/${p.slug}/${b.number}") }
+        .Rebuild => to("/p/${p.slug}/${start(p, Start { branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), source: "rebuild", by: me.name.clone() })?}")
+        _ => bl.Resp.html(200, build_page(Shell { title: "${p.name} #${b.number}", live: "/events?of=${b.id}", ..shell }, csrf, p, b, req.query("step") ?? "", o.data)?)
+    }
+}
+
+priv fn for_runner(o: Options, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let t = runner_token(req)?
+    if route == .Claim {
+        return match claim(t, req.json<yard.core.ClaimAsk>()?)? { .Some(w) => bl.Resp.json(200, w), .None => bl.Resp.empty(204) }
+    }
+    let j = leased(t, req, number(req.param("id"))?)?
+    match route {
+        .PutLog => { add_log(o.data, j, number(req.query("at"))?, number(req.query("lines"))?, number(req.query("raw"))?, req.bytes())?; going(j)? }
+        .PutOut => { add_outputs(o.data, j, number(req.query("at"))?, req.bytes())?; going(j)? }
+        .GetOut => {
+            // Only outputs that the step depends on.
+            let from = number(req.param("from"))?
+            if !work(j)?.needs.contains(from) { fail bl.Fail.NotFound }
+            let .Some(source) = job(from)? else { fail bl.Fail.NotFound }
+            let at = number(req.query("at"))?
+            if at < 0 || at >= source.out_bytes { return bl.Resp.empty(204) }
+            let fd = std.sys.Fs.open(out_path(o.data, from), .Read) catch { _ => fail bl.Fail.NotFound }
+            defer std.sys.Fs.close_quiet(move fd)
+            let part = std.sys.Fs.read_exact_at(fd, at.to_u64(), std.num.min(source.out_bytes - at, 524_288).to_u64()) catch { _ => fail bl.Fail.ServiceUnavailable }
+            bl.Resp.bytes(200, move part, "application/octet-stream")
+        }
+        .Plan => { planned(j, req.json<yard.core.Planned>()?)?; going(j)? }
+        .Finish => { finish(j, req.json<yard.core.Finished>()?)?; bl.Resp.empty(204) }
+        _ => going(j)?
+    }
+}
+
+@derive(std.Json)
+priv struct Name { name: str = "" }
+@derive(std.Json)
+priv struct Commit { message: str = "", author: Option<Name> = .None }
+@derive(std.Json)
+priv struct Push { @std.Json(rename: "ref") ref_: str = "", after: str = "", head_commit: Option<Commit> = .None }
+
+/// A push that GitHub, Gitea or Forgejo reports. The signature is checked before anything is read.
+priv fn hook(req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let .Some(p) = pipeline(req.param("slug") ?? "")? else { fail bl.Fail.Unauthorized }
+    let tag = std.enc.hex_decode_vec(std.text.strip_prefix(req.header("x-hub-signature-256") ?? "", "sha256=") ?? "") catch { _ => fail bl.Fail.Unauthorized }
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(p.hook), req.bytes(), tag) { fail bl.Fail.Unauthorized }
+    let kind = req.header("x-github-event") ?? req.header("x-gitea-event") ?? ""
+    if kind != "push" { return bl.Resp.empty(204) }
+    let id = req.header("x-github-delivery") ?? req.header("x-gitea-delivery") ?? ""
+    if id == "" || id.len() > 100 { fail bl.invalid("delivery", "is missing") }
+    let push = req.json<Push>()?
+    let branch = std.text.strip_prefix(push.ref_, "refs/heads/") ?? return bl.Resp.empty(204)
+    // Forty zeros: the branch was deleted.
+    if !is_branch(branch) || push.after.len() != 40 || push.after == "0000000000000000000000000000000000000000" { return bl.Resp.empty(204) }
+    for b in std.bytes.of_str(push.after) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fail bl.invalid("after", "is not a commit") } }
+    if change("INSERT INTO deliveries (id, pipeline_id, received_ms) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", [sql.text("${p.id}:$id"), sql.int(p.id), sql.int(now_ms())])? == 0 { return bl.Resp.empty(204) }
+    let _ = change("DELETE FROM deliveries WHERE received_ms < ?", [sql.int(now_ms() - 30 * DAY_MS)])?
+    let c = push.head_commit.clone() ?? Commit {}
+    let n = start(p, Start { branch: branch.clone(), commit: push.after.clone(), message: short(c.message, 400), author: short((c.author.clone() ?? Name {}).name, 100), source: "webhook" })?
+    bl.Resp.json(202, yard.core.Started { url: "/p/${p.slug}/$n" })
+}

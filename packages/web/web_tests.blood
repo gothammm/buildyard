@@ -1,0 +1,125 @@
+namespace yard.web
+
+priv bundle World = { std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Test, bl.Log.Off, bl.Live.Off, std.sys.Fs.Empty }
+
+priv const HOST: str = "localhost:8190"
+priv const KEY: str = "correct horse battery"
+priv const FILE: str = "concurrency: 2\nimage: alpine\nsteps:\n  - key: build\n    run: make\n    depends_on: []\n  - key: test\n    run: make test\n    depends_on: [build]\n  - key: lint\n    run: make lint\n    depends_on: []\n"
+
+priv fn get(path: str, key: str) -> bl.Resp needs { bl.Web } { bl.Web.respond(bl.Req.get(path).with_header("host", HOST).with_header("cookie", "buildyard=$key")) }
+
+priv fn post(path: str, body: str, key: str) -> bl.Resp needs { bl.Web } {
+    bl.Web.respond(bl.Req.post(path, body.clone()).with_header("host", HOST).with_header("sec-fetch-site", "same-origin").with_header("content-type", "application/x-www-form-urlencoded").with_header("cookie", "buildyard=$key"))
+}
+
+priv fn ask(c: str) -> yard.core.ClaimAsk { yard.core.ClaimAsk { claim: std.text.repeat(c, 64), name: "runner-$c", isolation: "gvisor", system: "linux/arm64", host: false, version: "0" } }
+
+/// A build whose pipeline file is read.
+priv fn planned_build(p: Pipeline, t: Token) -> Build needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let n = start(p, Start { branch: "main", source: "web" })?
+    let w = claim(t, ask("a"))? ?? fail bl.Fail.NotFound
+    let j = job(w.job)? ?? fail bl.Fail.NotFound
+    planned(j, yard.core.Planned { commit: std.text.repeat("1", 40), message: "First", author: "Ada", file: FILE })?
+    finish(j, yard.core.Finished { result: "passed" })?
+    build(p.id, n)? ?? fail bl.Fail.NotFound
+}
+
+priv fn ready() -> (Pipeline, Token) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { bl.Fail } {
+    // Zero means not yet, in the database.
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+    let _ = bl.db.migrate([migrations()]) catch { _ => fail bl.Fail.Internal }
+    let _ = add_token("test", "default")?
+    (add_pipeline("Blood rush", "https://example.com/a.git", "main", "default")?, tokens()?[0].clone())
+}
+
+priv fn states(b: Build) -> str needs { sql.Db, bl.Log } fails { bl.Fail } { std.text.join([j.state.clone() for j in jobs(b.id)?], " ") }
+
+priv fn beat(id: i64, key: str, lease: str) -> u16 needs { bl.Web } {
+    bl.Web.respond(bl.Req.post("/api/runner/jobs/$id/beat", "{}").with_header("host", HOST).with_header("authorization", "Bearer $key").with_header("x-lease", lease)).status
+}
+
+priv fn send(body: str, tag: str) -> u16 needs { bl.Web } {
+    bl.Web.respond(bl.Req.post("/hooks/blood-rush", body.clone()).with_header("host", HOST).with_header("content-type", "application/json").with_header("x-github-event", "push").with_header("x-github-delivery", "1").with_header("x-hub-signature-256", "sha256=$tag")).status
+}
+
+test "pages need a login, and a wrong password does not give one" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+        let _ = ready()?
+        set_account("ada", KEY)?
+        assert (get("/", "").header("location") ?? "") == "/login?back=/"
+        assert get("/", "x").status == 303
+        assert post("/login", "name=ada&password=wrong", "").header("set-cookie").is_none()
+        let key = log_in("ada", KEY)?
+        assert get("/", key).status == 200 && get("/", key).body.contains("Blood rush")
+        // Without the CSRF token, nothing changes.
+        assert post("/p/blood-rush/start", "branch=main", key).status == 403
+        assert builds(got(pipeline("blood-rush")?)?.id, 5)?.len() == 0
+        // A session is not a token of a runner.
+        assert post("/api/runner/claim", "{}", key).status == 401
+    }
+}
+
+priv fn got<T>(move o: Option<T>) -> T fails { bl.Fail } { match move o { .Some(x) => x, .None => fail bl.Fail.NotFound } }
+
+test "steps run in order, and never more than the limit" {
+    provide { World } {
+        let (p, t) = ready()?
+        let b = planned_build(p, t)?
+        assert states(b)? == "passed queued waiting queued"
+        let one = got(claim(t, ask("b"))?)?
+        // The same claim gets the same job, so a lost answer loses nothing.
+        assert got(claim(t, ask("b"))?)?.job == one.job
+        let two = got(claim(t, ask("c"))?)?
+        assert one.job != two.job && claim(t, ask("d"))?.is_none()
+        finish(got(job(one.job)?)?, yard.core.Finished { result: "passed" })?
+        assert states(b)? == "passed passed queued running"
+        finish(got(job(two.job)?)?, yard.core.Finished { result: "passed" })?
+        let last = got(claim(t, ask("d"))?)?
+        finish(got(job(last.job)?)?, yard.core.Finished { result: "passed" })?
+        assert build_of(b.id)?.state == "passed"
+    }
+}
+
+test "a failed step skips what waits for it, and cancel ends the rest" {
+    provide { World } {
+        let (p, t) = ready()?
+        let b = planned_build(p, t)?
+        let one = got(claim(t, ask("b"))?)?
+        finish(got(job(one.job)?)?, yard.core.Finished { result: "failed", code: "exit", happened: "It ended.", advice: "Correct it." })?
+        assert states(b)? == "passed failed skipped queued"
+        cancel(build_of(b.id)?)?
+        assert states(b)? == "passed failed skipped canceled"
+        assert build_of(b.id)?.state == "canceled"
+    }
+}
+
+test "only the runner with the lease can change a job" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+        let (p, t) = ready()?
+        let b = planned_build(p, t)?
+        let key = add_token("other", "default")?
+        let one = got(claim(t, ask("b"))?)?
+        assert beat(one.job, key, std.text.repeat("b", 64)) == 200
+        assert beat(one.job, key, std.text.repeat("c", 64)) == 409
+        assert states(b)? == "passed running waiting queued"
+    }
+}
+
+test "a webhook needs its signature and starts one build for each delivery" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false }) } {
+        let (p, _) = ready()?
+        let body = "{\"ref\":\"refs/heads/main\",\"after\":\"${std.text.repeat("a", 40)}\",\"head_commit\":{\"message\":\"Hi\",\"author\":{\"name\":\"Ada\"}}}"
+        let sign = std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(p.hook), std.bytes.of_str(body)))
+        assert send(body, std.text.repeat("0", 64)) == 401
+        assert send(body, sign) == 202
+        assert send(body, sign) == 204
+        assert builds(p.id, 5)?.len() == 1
+    }
+}
+
+test "addresses and branches that Git could take for something else are refused" {
+    for s in ["-x", "a..b", "a b", "/a", "a:b", "a@{1}"] { assert !is_branch(s) }
+    assert is_branch("feature/a-1")
+    for s in ["ext::sh -c id", "file:///etc", "--upload-pack=x", "http://a/b", "https://u:p@a/b"] { assert !is_repo(s, true) }
+    assert is_repo("/work/a", true) && !is_repo("/work/a", false) && is_repo("git@example.com:a/b.git", false)
+}

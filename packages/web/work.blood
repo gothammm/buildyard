@@ -1,0 +1,248 @@
+/// What runners do: take jobs, send logs and outputs, and say how a job ended. Each change is guarded by the lease of the job.
+namespace yard.web
+
+priv const LEASE_MS: i64 = 60_000
+/// Of the stored, compressed log of one job.
+priv const MAX_LOG: i64 = 67_108_864
+pub const MAX_OUTPUTS: i64 = 52_428_800
+
+priv fn state_of(j: Job, steps: Vec<yard.core.Step>) -> yard.core.State {
+    match j.state {
+        "waiting" => .Waiting
+        "queued" => .Queued
+        "running" => .Running
+        "passed" => .Passed
+        "failed" => .Failed { soft: j.place >= 0 && steps[j.place.to_u64()].soft_fail }
+        "canceled" => .Skipped { why: .Canceled }
+        _ => .Skipped { why: match j.reason { "branch" => .Branch, "environment" => .Environment, "approval" => .Approval, _ => .Dependency } }
+    }
+}
+
+priv fn steps_of(b: Build) -> Vec<yard.core.Step> { if b.definition == "" { [] } else { match try yard.core.parse(b.definition) { .Ok(p) => p.steps.clone(), .Err(_) => [] } } }
+
+/// Tells open pages that something of this build changed.
+priv fn tell(build_id: i64) needs { bl.Live } { let _ = bl.Live.send("build-$build_id", "state", "{}"); let _ = bl.Live.send("all", "state", "{}") }
+
+/// Moves the jobs of a build on as far as possible, and says how the build is.
+pub fn settle(build_id: i64) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let b = build_of(build_id)?
+    let steps = steps_of(b)
+    let now = now_ms()
+    let all = jobs(build_id)?
+    let asked = b.cancel_ms > 0
+    let states: Vec<yard.core.State> = []
+    let ids: Vec<i64> = []
+    let plan: yard.core.State = .Passed
+    for j in all { if j.place == PLAN { plan = state_of(j, steps); if asked && plan == .Queued { plan = .Skipped { why: .Canceled }; end_early(j.id, "canceled", "cancel", now)? } } else { states.push(state_of(j, steps)); ids.push(j.id) } }
+    if states.len() == steps.len() {
+        let before = states.clone()
+        yard.core.advance(steps, mut states, asked)
+        for i in 0..states.len() {
+            if states[i] == before[i] { continue }
+            match states[i] {
+                .Queued => { let _ = change("UPDATE jobs SET state = 'queued', queued_ms = ? WHERE id = ? AND state = 'waiting'", [sql.int(now), sql.int(ids[i])])? }
+                .Skipped { why } => end_early(ids[i], if why == .Canceled { "canceled" } else { "skipped" }, if why == .Canceled { "cancel" } else { "dependency" }, now)?
+                _ => {}
+            }
+        }
+    }
+    let open = !plan.is_final()
+    let running = plan == .Running
+    for s in states { if !s.is_final() { open = true }; if s == .Running { running = true } }
+    let state = if open { if asked { "canceling" } else if running || b.started_ms > 0 { "running" } else { "queued" } }
+        else if asked { "canceled" } else if plan == .Passed && yard.core.passed(states) { "passed" } else { "failed" }
+    let _ = change("UPDATE builds SET state = ?, finished_ms = ? WHERE id = ? AND finished_ms = 0", [sql.text(state), sql.int(if open { 0 } else { now }), sql.int(build_id)])?
+    tell(build_id)
+}
+
+priv fn end_early(id: i64, state: str, reason: str, now: i64) needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let _ = change("UPDATE jobs SET state = ?, reason = ?, finished_ms = ? WHERE id = ? AND state IN ('waiting', 'queued')", [sql.text(state), sql.text(reason), sql.int(now), sql.int(id)])?
+}
+
+/// Gives the runner its next job, or nothing. The same claim gets the same job.
+pub fn claim(t: Token, a: yard.core.ClaimAsk) -> Option<yard.core.ClaimAnswer> needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    if !is_secret(a.claim) { fail bl.invalid("claim", "must be 64 hex digits") }
+    if a.name == "" || a.name.len() > 60 || a.system.len() > 40 || a.version.len() > 40 { fail bl.invalid("name", "must have 1 to 60 characters") }
+    let now = now_ms()
+    let _ = change("INSERT INTO runners (name, queue, isolation, system, version, seen_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (queue, name) DO UPDATE SET isolation = excluded.isolation, system = excluded.system, version = excluded.version, seen_ms = excluded.seen_ms", [sql.text(a.name), sql.text(t.queue), sql.text(a.isolation), sql.text(a.system), sql.text(a.version), sql.int(now)])?
+    let lease = hash(a.claim)
+    if row_of<Job>("SELECT $J FROM jobs WHERE lease = ? AND state = 'running'", [sql.text(lease)])? is .Some(j) { return .Some(work(j)?) }
+    let rank = match a.isolation { "gvisor" => 2u64, "container" => 1u64, _ => 0u64 }
+    for b in rows_of<Build>("SELECT $B FROM builds WHERE state IN ('queued', 'running') ORDER BY id", [])? {
+        let all = jobs(b.id)?
+        let limit: u64 = 1
+        if b.definition != "" { if (try yard.core.parse(b.definition)) is .Ok(p) { limit = p.concurrency } }
+        let busy: u64 = 0
+        for j in all { if j.state == "running" { busy += 1 } }
+        if busy >= limit { continue }
+        for j in all {
+            if j.state != "queued" || j.queue != t.queue { continue }
+            if j.place != PLAN {
+                if j.on_host == 1 { if !a.host { continue } }
+                else {
+                    // A system without an architecture is any Linux.
+                    if j.system != "" && j.system != "linux" && j.system != a.system { continue }
+                    let least = match j.isolation { "gvisor" => 2u64, "container" => 1u64, _ => 0u64 }
+                    if rank < std.num.max(least, 1) { continue }
+                }
+            }
+            let _ = change("UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued'", [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])?
+            let _ = change("UPDATE builds SET started_ms = ? WHERE id = ? AND started_ms = 0", [sql.int(now), sql.int(b.id)])?
+            settle(b.id)?
+            return .Some(work(j)?)
+        }
+    }
+    .None
+}
+
+priv fn work(j: Job) -> yard.core.ClaimAnswer needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let b = build_of(j.build_id)?
+    let p = pipeline_of(b.pipeline_id)?
+    let needs_: Vec<i64> = []
+    if j.place >= 0 {
+        let steps = steps_of(b)
+        for other in jobs(b.id)? { if other.place >= 0 && steps[j.place.to_u64()].depends_on.contains(other.place.to_u64()) && other.out_bytes > 0 && other.state == "passed" { needs_.push(other.id) } }
+    }
+    yard.core.ClaimAnswer { job: j.id, kind: if j.place == PLAN { "plan" } else { "command" }, place: j.place, project: p.slug.clone(), number: b.number, repo: p.repo.clone(), branch: b.branch.clone(), default_branch: p.default_branch.clone(), commit: b.commit_sha.clone(), path: p.path.clone(), definition: b.definition.clone(), needs: needs_ }
+}
+
+/// The running job that this request holds the lease of. 409 if it is not its job any more.
+pub fn leased(t: Token, req: bl.Req, id: i64) -> Job needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let .Some(j) = row_of<Job>("SELECT $J FROM jobs WHERE id = ? AND lease = ? AND queue = ? AND state = 'running'", [sql.int(id), sql.text(hash(req.header("x-lease") ?? "")), sql.text(t.queue)])? else { fail .Conflict }
+    let _ = change("UPDATE jobs SET lease_ms = ? WHERE id = ?", [sql.int(now_ms() + LEASE_MS), sql.int(id)])?
+    let _ = change("UPDATE runners SET seen_ms = ? WHERE queue = ? AND name = ?", [sql.int(now_ms()), sql.text(t.queue), sql.text(j.runner)])?
+    j
+}
+
+pub fn going(j: Job) -> bl.Resp needs { sql.Db, bl.Log } fails { bl.Fail } { bl.Resp.json(200, yard.core.Going { cancel: build_of(j.build_id)?.cancel_ms > 0 }) }
+
+pub fn log_path(data: str, id: i64) -> str { "$data/logs/$id.gz" }
+pub fn out_path(data: str, id: i64) -> str { "$data/outputs/$id.tar.gz" }
+
+priv fn append(path: str, at: i64, bytes: [u8]) needs { std.sys.Fs } fails { bl.Fail } {
+    let done: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let n: u64 = 0
+        while n < bytes.len { n += std.sys.Fs.write_at(fd, at.to_u64() + n, bytes[n..])? }
+    }
+    if done is .Err(_) { fail .ServiceUnavailable }
+}
+
+/// Stores a piece of the log: whole lines, compressed with gzip. A piece that is there already is fine, and a gap is a 409.
+pub fn add_log(data: str, j: Job, at: i64, lines: i64, raw: i64, bytes: [u8]) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live } fails { bl.Fail } {
+    if at < j.log_bytes { return }
+    if at != j.log_bytes || lines < 1 || raw < 0 || bytes.len == 0 { fail .Conflict }
+    if j.log_bytes + bytes.len.to_i64() > MAX_LOG { fail .PayloadTooLarge }
+    append(log_path(data, j.id), at, bytes)?
+    let long = bytes.len.to_i64()
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let _ = sql.exec("INSERT INTO chunks (job_id, at, bytes, first_line, lines) VALUES (?, ?, ?, ?, ?)", [sql.int(j.id), sql.int(at), sql.int(long), sql.int(j.log_lines + 1), sql.int(lines)])?
+        let _ = sql.exec("UPDATE jobs SET log_bytes = log_bytes + ?, log_raw = log_raw + ?, log_lines = log_lines + ? WHERE id = ?", [sql.int(long), sql.int(raw), sql.int(lines), sql.int(j.id)])?
+    } } catch { x => fail broken(x) }
+    let _ = bl.Live.send("build-${j.build_id}", "log", "{\"job\":${j.id},\"lines\":${j.log_lines + lines}}")
+}
+
+@derive(sql.Row)
+priv struct Chunk { at: i64, bytes: i64, first_line: i64, lines: i64 }
+
+/// Lines of a log from `from`, which counts from 1. Opens only the pieces that have them.
+pub fn read_log(data: str, job_id: i64, from: i64, many: i64) -> Vec<(i64, str)> needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    let out: Vec<(i64, str)> = []
+    for c in rows_of<Chunk>("SELECT at, bytes, first_line, lines FROM chunks WHERE job_id = ? AND first_line + lines > ? AND first_line < ? ORDER BY at", [sql.int(job_id), sql.int(from), sql.int(from + many)])? {
+        let text = open_chunk(data, job_id, c)
+        let n = c.first_line
+        for line in text.split("\n") {
+            if n >= c.first_line + c.lines { break }
+            if n >= from && n < from + many { out.push((n, line.clone())) }
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn open_chunk(data: str, job_id: i64, c: Chunk) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(log_path(data, job_id), .Read) catch { _ => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let packed = std.sys.Fs.read_exact_at(fd, c.at.to_u64(), c.bytes.to_u64()) catch { _ => return "" }
+    std.sys.decode_utf8_lossy(std.compress.gzip.decompress(packed, 8_388_608) catch { _ => return "" })
+}
+
+pub fn add_outputs(data: str, j: Job, at: i64, bytes: [u8]) needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    if at < j.out_bytes { return }
+    if at != j.out_bytes || bytes.len == 0 { fail .Conflict }
+    if at + bytes.len.to_i64() > MAX_OUTPUTS { fail .PayloadTooLarge }
+    append(out_path(data, j.id), at, bytes)?
+    let _ = change("UPDATE jobs SET out_bytes = out_bytes + ? WHERE id = ?", [sql.int(bytes.len.to_i64()), sql.int(j.id)])?
+}
+
+/// The pipeline file as the runner found it. It becomes the jobs of the build, or the reason why it cannot.
+pub fn planned(j: Job, a: yard.core.Planned) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    if j.place != PLAN || a.commit.len() != 40 || a.message.len() > 500 || a.author.len() > 200 { fail .Conflict }
+    let _ = change("UPDATE builds SET commit_sha = ?, message = ?, author = ? WHERE id = ?", [sql.text(a.commit), sql.text(a.message), sql.text(a.author), sql.int(j.build_id)])?
+    let b = build_of(j.build_id)?
+    let pipe = pipeline_of(b.pipeline_id)?
+    let p = match try yard.core.parse(a.file) {
+        .Ok(p) => p
+        .Err(e) => {
+            let said: Vec<str> = []
+            for m in e.mistakes { said.push(if m.line > 0 { "${pipe.path}:${m.line}: ${m.text}" } else { "${pipe.path}: ${m.text}" }) }
+            finish(j, failed_by(.ConfigInvalid { said: std.text.join(said, "\n") }, 0))?
+            return
+        }
+    }
+    let now = now_ms()
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let _ = sql.exec("UPDATE builds SET definition = ? WHERE id = ?", [sql.text(a.file), sql.int(b.id)])?
+        for i in 0..p.steps.len() {
+            let s = p.steps[i].clone()
+            let here = s.branches.is_empty()
+            for rule in s.branches { if yard.core.branch_matches(rule, b.branch) { here = true } }
+            // Environments and approvals are not part of this version, so what needs them must not run.
+            let why = if !here { "branch" } else if s.environment.is_some() { "environment" } else if s.needs_approval { "approval" } else { "" }
+            let _ = sql.exec("INSERT INTO jobs (build_id, place, step, label, queue, system, isolation, on_host, state, reason, finished_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [sql.int(b.id), sql.int(i.to_i64()), sql.text(s.key), sql.text(s.label), sql.text(s.queue.clone() ?? pipe.queue), sql.text(s.system.clone() ?? ""), sql.text(s.min_isolation.name()), sql.int(if s.on_host { 1 } else { 0 }), sql.text(if why == "" { "waiting" } else { "skipped" }), sql.text(why), sql.int(if why == "" { 0 } else { now })])?
+        }
+    } } catch { x => fail broken(x) }
+    finish(j, yard.core.Finished { result: "passed", run_ms: now - j.started_ms })?
+}
+
+pub fn failed_by(c: yard.core.Cause, run_ms: i64) -> yard.core.Finished {
+    let w = c.words()
+    yard.core.Finished { result: "failed", code: w.code.clone(), happened: w.happened.clone(), advice: w.advice.clone(), run_ms }
+}
+
+priv fn short(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most])}..." } }
+
+/// Ends a running job for good.
+pub fn finish(j: Job, a: yard.core.Finished) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let asked = build_of(j.build_id)?.cancel_ms > 0
+    let state = if asked && a.result != "passed" { "canceled" } else if a.result == "passed" { "passed" } else { "failed" }
+    let _ = change("UPDATE jobs SET state = ?, reason = ?, happened = ?, advice = ?, command = ?, error_line = ?, prepare_ms = ?, run_ms = ?, finished_ms = ?, lease_ms = 0 WHERE id = ? AND state = 'running'", [sql.text(state), sql.text(if state == "canceled" { "cancel" } else { short(a.code, 40) }), sql.text(short(a.happened, 4_000)), sql.text(short(a.advice, 1_000)), sql.text(short(a.command, 1_000)), sql.int(std.num.max(a.error_line, 0)), sql.int(std.num.max(a.prepare_ms, 0)), sql.int(std.num.max(a.run_ms, 0)), sql.int(now_ms()), sql.int(j.id)])?
+    settle(j.build_id)?
+}
+
+/// Ends what nobody works on any more. Any request can cause it, at most every 5 seconds.
+pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'running' AND lease_ms < ?", [sql.int(now)])? { finish(j, failed_by(.RunnerLost, now - j.started_ms))? }
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'queued' AND queued_ms < ?", [sql.int(now - DAY_MS)])? {
+        let _ = change("UPDATE jobs SET state = 'running' WHERE id = ?", [sql.int(j.id)])?
+        finish(j, failed_by(.NoRunner { queue: j.queue.clone() }, 0))?
+    }
+    // Outputs are only for the steps of the same build.
+    for j in rows_of<Job>("SELECT $J FROM jobs WHERE out_bytes > 0 AND build_id IN (SELECT id FROM builds WHERE finished_ms > 0 AND finished_ms < ?) LIMIT 20", [sql.int(now - DAY_MS)])? {
+        std.sys.Fs.remove(out_path(data, j.id)) ?? ()
+        let _ = change("UPDATE jobs SET out_bytes = 0 WHERE id = ?", [sql.int(j.id)])?
+    }
+    // The oldest logs go first when they need more than 500 MiB.
+    if count("SELECT coalesce(sum(log_bytes), 0) AS n FROM jobs", [])? > 524_288_000 {
+        for j in rows_of<Job>("SELECT $J FROM jobs WHERE log_bytes > 0 AND finished_ms > 0 ORDER BY id LIMIT 20", [])? {
+            std.sys.Fs.remove(log_path(data, j.id)) ?? ()
+            let _ = change("DELETE FROM chunks WHERE job_id = ?", [sql.int(j.id)])?
+            let _ = change("UPDATE jobs SET log_bytes = 0, log_lines = 0 WHERE id = ?", [sql.int(j.id)])?
+        }
+    }
+}
+
+/// A runner may be fine although the server was away, so its jobs get time to report.
+pub fn after_start() needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = change("UPDATE jobs SET lease_ms = ? WHERE state = 'running'", [sql.int(now_ms() + LEASE_MS)])? }

@@ -1,0 +1,162 @@
+/// The connection to the server. All requests begin here, so a server never needs to reach a runner.
+namespace yard.runner
+
+pub struct Link { pub server: str, pub token: str }
+
+/// What the server said, or that it did not answer.
+priv enum Answer { Said { status: u16, body: Vec<u8> }, Silence { why: str } }
+
+pub bundle Net = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// Without TLS the token could be read on the way, so that is only for this computer.
+pub fn is_safe(server: str) -> bool {
+    if server.starts_with("https://") { return true }
+    let rest = std.text.strip_prefix(server, "http://") ?? return false
+    let host = rest[0..rest.find(":") ?? rest.len()]
+    host == "127.0.0.1" || host == "localhost"
+}
+
+priv fn ask(l: Link, move req: http.ClientRequest, lease: str) -> Answer needs { Net } {
+    let limit = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+    let full = try { http.ClientRequest.with_header(http.ClientRequest.with_bearer(move req, l.token)?, "x-lease", lease)? }
+    let .Ok(r) = full else { return .Silence { why: "the token is not valid" } }
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: is_safe(l.server), allow_private_ips: true }) } {
+        match try http.Client.execute(r.clone().with_timeout(limit)) {
+            .Ok(a) => .Said { status: a.status, body: a.body.clone() }
+            .Err(x) => match x.status() { .Some(s) => .Said { status: s, body: [] }, .None => .Silence { why: x.describe() } }
+        }
+    }
+}
+
+priv fn post<T: std.Json>(l: Link, path: str, lease: str, body: T) -> Answer needs { Net } { ask(l, http.ClientRequest.post("${l.server}$path").with_json(body), lease) }
+priv fn put(l: Link, path: str, lease: str, body: Vec<u8>) -> Answer needs { Net } { ask(l, http.ClientRequest.put("${l.server}$path").with_bytes_body(body.clone()), lease) }
+
+/// Why a job has to end before it is done.
+@derive(Copy, Eq)
+pub enum End { None, Canceled, Lost }
+
+/// The log on its way, and what the server wants.
+priv struct Stream {
+    text: str = ""
+    lines: i64 = 0
+    /// What was sent and not answered. It is sent again as it is.
+    waiting: Vec<u8> = []
+    waiting_lines: i64 = 0
+    waiting_raw: i64 = 0
+    /// Compressed bytes that the server has.
+    at: i64 = 0
+    raw: u64 = 0
+    /// The last lines after the limit, and how many there are in all.
+    tail: std.VecDeque<str>
+    tail_bytes: u64 = 0
+    left: i64 = 0
+    kept: i64 = 0
+    heard: u64
+    tried: u64 = 0
+    end: End = .None
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const PIECE: u64 = 262_144
+/// Of the raw log, the first part and the last one are kept, because errors are at the end.
+priv const FIRST: u64 = 62_914_560
+priv const LAST: u64 = 4_194_304
+
+/// Sends the lines of a job to the server and hears whether it goes on.
+pub service Report {
+    /// Adds a line of the runner itself, such as the output of Git.
+    fn line(text: str)
+    fn ended() -> End
+    /// Sends the rest. Gives how many lines were left out in the middle, and after which.
+    fn close() -> (i64, i64)
+}
+
+priv fn fresh() -> std.sync.Mutex<Stream> needs { std.sys.Clock } { std.sync.Mutex.new(Stream { heard: std.sys.Clock.now(), tail: std.VecDeque.new<str>() }) }
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+pub layer ToServer(l: Link, job: i64, lease: str): yard.run.View, Report needs { Net } {
+    let state: std.sync.Mutex<Stream> = fresh()
+
+    fn show(x: yard.run.Event) { if x is .Line { text, .. } { std.sync.Mutex.with(state) { mut s => add(mut s, l, job, lease, text) } } }
+    fn goes_on() -> bool { std.sync.Mutex.with(state) { mut s => { turn(mut s, l, job, lease); s.end == .None } } }
+    fn line(text: str) { std.sync.Mutex.with(state) { mut s => add(mut s, l, job, lease, text) } }
+    fn ended() -> End { std.sync.Mutex.with(state) { mut s => s.end } }
+    fn close() -> (i64, i64) { std.sync.Mutex.with(state) { mut s => { let kept = s.kept; let out = std.num.max(s.left - s.tail.len().to_i64(), 0); last(mut s, l, job, lease); (out, kept) } } }
+}
+
+priv fn add(mut s: Stream, l: Link, job: i64, lease: str, text: str) needs { Net } {
+    let long = text.len() + 1
+    if s.raw + long > FIRST {
+        s.left += 1
+        s.tail.push_back(text.clone())
+        s.tail_bytes += long
+        while s.tail_bytes > LAST { s.tail_bytes -= (s.tail.pop_front() ?? "").len() + 1 }
+        return
+    }
+    s.raw += long
+    s.kept += 1
+    push(mut s, text)
+    // While the server does not answer, this tries again only as often as `turn`.
+    if s.text.len() >= PIECE && (s.waiting.is_empty() || std.sys.Clock.now() - s.tried > SECOND / 2) { flush(mut s, l, job, lease) }
+}
+
+priv fn push(mut s: Stream, text: str) { s.text.push(text); s.text.push("\n"); s.lines += 1 }
+
+/// Twice a second what is new, and a sign of life every 10 seconds.
+priv fn turn(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
+    let now = std.sys.Clock.now()
+    if s.end != .None || now - s.tried < SECOND / 2 { return }
+    if s.lines > 0 || s.waiting.len() > 0 { flush(mut s, l, job, lease) }
+    else if now - s.tried > 10 * SECOND || (s.tried == 0 && now - s.heard > SECOND) { s.tried = now; let _ = hear(mut s, post(l, "/api/runner/jobs/$job/beat", lease, yard.core.Going { cancel: false })) }
+}
+
+priv fn flush(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
+    if s.end == .Lost { return }
+    if s.waiting.is_empty() {
+        if s.lines == 0 { return }
+        // Whole lines, and not much more than a piece.
+        let piece = if s.text.len() <= 2 * PIECE { std.bytes.of_str(s.text) } else {
+            let all = std.bytes.of_str(s.text)
+            let to = PIECE
+            while to < all.len() && all[to - 1] != '\n' { to += 1 }
+            all[0..to].to_vec()
+        }
+        let lines: i64 = 0
+        for b in piece { if b == '\n' { lines += 1 } }
+        s.text = s.text[piece.len()..].clone()
+        s.lines -= lines
+        s.waiting = std.compress.gzip.compress_level(piece, 4)
+        s.waiting_lines = lines
+        s.waiting_raw = piece.len().to_i64()
+    }
+    s.tried = std.sys.Clock.now()
+    if hear(mut s, put(l, "/api/runner/jobs/$job/log?at=${s.at}&lines=${s.waiting_lines}&raw=${s.waiting_raw}", lease, s.waiting)) { s.at += s.waiting.len().to_i64(); s.waiting = [] }
+}
+
+/// Whether the server took it.
+priv fn hear(mut s: Stream, a: Answer) -> bool needs { std.sys.Clock } {
+    match a {
+        .Said { status, body } => {
+            // Another runner state than ours: the job is over for the server.
+            if status == 409 || status == 401 { s.end = .Lost; return false }
+            if status != 200 { if std.sys.Clock.now() - s.heard > 40 * SECOND { s.end = .Lost }; return false }
+            s.heard = std.sys.Clock.now()
+            let g = std.json.decode<yard.core.Going>(std.sys.decode_utf8_lossy(body)) ?? yard.core.Going { cancel: false }
+            if g.cancel && s.end == .None { s.end = .Canceled }
+            true
+        }
+        .Silence { .. } => { if std.sys.Clock.now() - s.heard > 40 * SECOND { s.end = .Lost }; false }
+    }
+}
+
+priv fn last(mut s: Stream, l: Link, job: i64, lease: str) needs { Net } {
+    let out = s.left - s.tail.len().to_i64()
+    if out > 0 { push(mut s, "[buildyard] $out lines were left out here: the log is longer than 64 MiB") }
+    while s.tail.pop_front() is .Some(t) { push(mut s, t) }
+    while s.end != .Lost && (s.lines > 0 || s.waiting.len() > 0) {
+        let before = s.at
+        flush(mut s, l, job, lease)
+        if s.at == before { pause(500) }
+    }
+}

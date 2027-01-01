@@ -120,7 +120,7 @@ priv fn Reader.names(mut r: Reader, id: yaml.NodeId, key: str, line: u64) -> Opt
     for i in 0..r.doc.child_count(v) {
         let .Some(c) = r.doc.at(v, i) else { continue }
         let s = if r.doc.kind(c) == .Scalar { r.doc.as_str(c) ?? "" } else { "" }
-        if s.trim().is_empty() { r.wrong(line, "$key has an entry that is not a text") } else { out.push(s) }
+        if s.trim().is_empty() { r.wrong(line, "$key has an entry that is not a text. Put it in quotes if it has a colon and a space") } else { out.push(s) }
     }
     .Some(out)
 }

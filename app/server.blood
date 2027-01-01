@@ -1,0 +1,112 @@
+/// The commands `serve`, `local`, `runner` and `user add`.
+namespace buildyard
+
+priv fn lost(f: bl.Fail) -> Stop { Stop { code: 1, text: "the database does not work: ${f.status()}" } }
+
+/// The folder of the server, which only its owner can read: it has the code's outputs and the logs.
+priv fn data_folder(given: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let data = if given != "" { given.clone() } else { "${state_folder()?}/server" }
+    for f in ["logs", "outputs"] { std.sys.Fs.make_dir_all("$data/$f") catch { e => fail io(e) } }
+    let _ = yard.run.output_of("chmod", ["700", data.clone()], "") catch { _ => fail Stop { code: 1, text: "could not protect $data" } }
+    data
+}
+
+priv fn migrate() needs { sql.Db } fails { Stop } {
+    let _ = bl.db.migrate([yard.web.migrations()]) catch { e => fail Stop { code: 1, text: "could not prepare the database: $e" } }
+}
+
+priv fn password() -> str needs { std.sys.Random } fails { Stop } { std.enc.hex_str(std.sys.Random.bytes(12) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } }) }
+
+priv fn add_user(name: str, data: str, stdin: bool) -> u8 needs { std.sys.Host } fails { Stop } {
+    adding(name, data, stdin) catch {
+        Stop { code, text } => fail Stop { code, text: text.clone() }
+        e => fail Stop { code: 1, text: "the database does not open: $e" }
+    }
+}
+
+priv fn adding(name: str, data: str, stdin: bool) -> u8 needs { std.sys.Host } fails { Stop, sql.Error } {
+    let folder = data_folder(data)?
+    let key = if stdin { std.bytes.Bytes.into_str_lossy(std.sys.Stdio.read_all_bytes(1_000) catch { e => fail io(e) }).trim().clone() } else { password()? }
+    let wrong = yard.web.wrong_account(name, key)
+    if wrong != "" { fail Stop { code: 2, text: wrong } }
+    provide { bl.Log.Stderr, sql.sqlite.Open("$folder/buildyard.db", sql.sqlite.OpenOptions {}) } {
+        migrate()?
+        yard.web.set_account(name, key) catch { f => fail lost(f) }
+    }
+    print(if stdin { "$name can log in\n" } else { "$name can log in with the password $key\n" })?
+    0
+}
+
+priv fn serve(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop } {
+    serving(o) catch {
+        Stop { code, text } => fail Stop { code, text: text.clone() }
+        std.sys.IoError { kind, path } => fail Stop { code: 1, text: "$path: ${std.sys.IoKind.message(kind)}" }
+        e => fail Stop { code: 1, text: "the database does not open: $e" }
+    }
+}
+
+priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.Error, std.sys.IoError } {
+    let data = data_folder(o.data)?
+    let url = if o.url != "" { o.url.clone() } else { "http://localhost:${o.port}" }
+    provide { bl.Log.Stderr, sql.sqlite.Open("$data/buildyard.db", sql.sqlite.OpenOptions {}) } {
+        migrate()?
+        yard.web.after_start() catch { f => fail lost(f) }
+        let known = yard.web.has_users() catch { f => fail lost(f) }
+        if !known {
+            if o.local {
+                let key = password()?
+                yard.web.set_account("admin", key) catch { f => fail lost(f) }
+                print("Log in as admin with the password $key\n")?
+            } else { print("There are no users yet. Add one with buildyard user add NAME\n")? }
+        }
+        let children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+        defer stop_all(move children)
+        if o.runners > 0 {
+            // The token is new at each start, and only these runners know it.
+            for t in yard.web.tokens() catch { f => fail lost(f) } { if t.name == OWN { yard.web.remove_token(t.id) catch { f => fail lost(f) } } }
+            let token = yard.web.add_token(OWN, "default") catch { f => fail lost(f) }
+            let me = std.sys.Process.self_path() catch { e => fail io(e) }
+            for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
+        }
+        print("Buildyard is at $url\n")?
+        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local }) } {
+            bl.server.serve_live_on(o.listen, o.port, bl.server.Limits {}) catch {
+                std.sys.IoError { kind, .. } => fail Stop { code: 1, text: "cannot listen on port ${o.port}: ${std.sys.IoKind.message(kind)}" }
+                _ => fail Stop { code: 1, text: "two pages have the same address" }
+            }
+        }
+    }
+    0
+}
+
+/// The name of the token of runners that the server starts itself.
+priv const OWN: str = "this server"
+
+priv fn child(o: ServeOptions, me: str, token: str, home: str, n: u64) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(me)
+    for a in ["runner", "--server", "http://127.0.0.1:${o.port}", "--name", "runner-$n", "--home", home.clone()] { std.sys.arg(mut cmd, a) }
+    if o.local { std.sys.arg(mut cmd, "--local") }
+    if o.allow_host { std.sys.arg(mut cmd, "--allow-host") }
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN"]
+    env.push("BUILDYARD_TOKEN=$token")
+    cmd.env = .Some(move env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail io(e) }
+}
+
+/// Lets the runners stop their containers.
+priv fn stop_all(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    for c in children { std.sys.Process.kill(c.pid().to_u64(), 15) ?? () }
+    std.Vec.drain_with(move children) { move c =>
+        let gone = c.wait_within(25_000_000_000) ?? .None
+        if gone.is_some() { let _ = std.sys.IoChild.wait(move c) ?? .Unknown } else { std.sys.IoChild.abort(move c) }
+    }
+}
+
+priv fn work(o: WorkOptions) -> u8 needs { std.sys.Host } fails { Stop } {
+    let .Some(token) = std.sys.Env.var_non_empty("BUILDYARD_TOKEN") else { fail Stop { code: 2, text: "set BUILDYARD_TOKEN to a token from the page Runners of the server" } }
+    if !yard.runner.is_safe(o.server) { fail Stop { code: 2, text: "--server must begin with https://, because the token is sent to it" } }
+    let name = if o.name != "" { o.name.clone() } else { std.sys.Env.hostname() ?? "runner" }
+    let home = if o.home != "" { o.home.clone() } else { "${state_folder()?}/runner/${yard.run.short_hash("${o.server} $name")}" }
+    yard.runner.work(yard.runner.Options { link: yard.runner.Link { server: o.server.clone(), token: token.clone() }, name, home, allow_host: o.allow_host, local: o.local, version: VERSION }) catch { e => fail io(e) }
+    0
+}

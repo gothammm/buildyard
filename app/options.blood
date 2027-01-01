@@ -7,7 +7,25 @@ pub enum Command {
     Validate { json: bool }
     Run { o: RunOptions }
     ClearCache
+    Serve { o: ServeOptions }
+    Work { o: WorkOptions }
+    AddUser { name: str, data: str, stdin: bool }
 }
+
+/// The server. `local` is one with runners and with folders as repositories.
+@derive(Eq, Show)
+pub struct ServeOptions {
+    pub local: bool
+    pub port: u16 = 8190
+    pub listen: [u8; 4] = [127, 0, 0, 1]
+    pub url: str = ""
+    pub data: str = ""
+    pub runners: u64 = 0
+    pub allow_host: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WorkOptions { pub server: str = "", pub name: str = "", pub home: str = "", pub local: bool = false, pub allow_host: bool = false }
 
 @derive(Eq, Show)
 pub struct RunOptions {
@@ -31,6 +49,10 @@ Usage:
   buildyard run [STEP...]   Run the pipeline of this folder, or some steps and what they wait for
   buildyard validate        Check .buildyard/pipeline.yml
   buildyard cache clear     Delete the caches of this project
+  buildyard local           Run the server and two runners on this computer
+  buildyard serve           Run the server
+  buildyard runner          Run steps for a server, with its token in BUILDYARD_TOKEN
+  buildyard user add NAME   Add a person, or give them another password
 
 Options of run:
   --clean                   Run the last commit, without your uncommitted changes
@@ -39,6 +61,24 @@ Options of run:
   --approve STEP            Run a step that needs approval
   --allow-host              Allow steps with sandbox: host to run on this machine
   --json                    Print events as lines of JSON
+
+Options of local and serve:
+  --port PORT               The port, 8190 if you leave it out
+  --listen ADDRESS          The IPv4 address to listen on, 127.0.0.1 if you leave it out
+  --url URL                 The address that people open, such as https://ci.example.com
+  --data FOLDER             The folder of the database, logs and outputs
+  --runners N               How many runners to start with the server
+  --allow-host              Allow steps with sandbox: host on those runners
+
+Options of runner:
+  --server URL              The address of the server
+  --name NAME               The name of this runner, the name of the computer if you leave it out
+  --home FOLDER             The folder for code and repositories
+  --allow-host              Allow steps with sandbox: host to run on this machine
+
+Options of user add:
+  --data FOLDER             The folder of the database
+  --stdin                   Read the password instead of making one
 
 Exit status of run: 0 passed, 1 failed, 2 invalid pipeline or command, 130 interrupted
 "#
@@ -57,8 +97,68 @@ pub fn read(args: [str]) -> Command fails { Usage } {
         }
         "cache" => if rest.len == 1 && rest[0] == "clear" { .ClearCache } else { fail Usage { text: "use buildyard cache clear" } }
         "run" => .Run { o: read_run(rest)? }
+        "serve" | "local" => .Serve { o: read_serve(rest, args[0] == "local")? }
+        "runner" => .Work { o: read_work(rest)? }
+        "user" => {
+            if rest.len < 2 || rest[0] != "add" || rest[1].starts_with("-") { fail Usage { text: "use buildyard user add NAME" } }
+            let data = ""
+            let stdin = false
+            let i: u64 = 2
+            while i < rest.len { match rest[i] { "--stdin" => stdin = true, "--data" => data = value_of(rest, mut i)?, a => fail Usage { text: "user add has no option $a" } }; i += 1 }
+            .AddUser { name: rest[1].clone(), data, stdin }
+        }
         _ => fail Usage { text: "there is no command ${args[0]}" }
     }
+}
+
+/// The value after an option, and moves on to it.
+priv fn value_of(args: [str], mut i: u64) -> str fails { Usage } {
+    if i + 1 >= args.len { fail Usage { text: "${args[i]} needs a value" } }
+    i += 1
+    args[i].clone()
+}
+
+priv fn read_serve(args: [str], local: bool) -> ServeOptions fails { Usage } {
+    let o = ServeOptions { local, runners: if local { 2 } else { 0 } }
+    let i: u64 = 0
+    while i < args.len {
+        match args[i] {
+            "--allow-host" => o.allow_host = true
+            "--url" => { o.url = value_of(args, mut i)?; if !(o.url.starts_with("https://") || o.url.starts_with("http://")) || o.url.ends_with("/") { fail Usage { text: "--url must be like https://ci.example.com" } } }
+            "--data" => o.data = value_of(args, mut i)?
+            "--port" => { let n = std.num.parse_i64(value_of(args, mut i)?) ?? 0; if n < 1 || n > 65535 { fail Usage { text: "--port must be from 1 to 65535" } }; o.port = n.to_u16() }
+            "--runners" => { let n = std.num.parse_i64(value_of(args, mut i)?) ?? -1; if n < 0 || n > 64 { fail Usage { text: "--runners must be from 0 to 64" } }; o.runners = n.to_u64() }
+            "--listen" => {
+                let parts = value_of(args, mut i)?.split(".")
+                let all: Vec<u8> = []
+                for p in parts { let n = std.num.parse_i64(p) ?? -1; if n >= 0 && n < 256 { all.push(n.to_u8()) } }
+                if parts.len() != 4 || all.len() != 4 { fail Usage { text: "--listen must be an IPv4 address" } }
+                o.listen = [all[0], all[1], all[2], all[3]]
+            }
+            a => fail Usage { text: "${if local { "local" } else { "serve" }} has no option $a" }
+        }
+        i += 1
+    }
+    o
+}
+
+priv fn read_work(args: [str]) -> WorkOptions fails { Usage } {
+    let o = WorkOptions {}
+    let i: u64 = 0
+    while i < args.len {
+        match args[i] {
+            "--allow-host" => o.allow_host = true
+            // The server on this computer starts its runners with it.
+            "--local" => o.local = true
+            "--server" => o.server = value_of(args, mut i)?
+            "--name" => o.name = value_of(args, mut i)?
+            "--home" => o.home = value_of(args, mut i)?
+            a => fail Usage { text: "runner has no option $a" }
+        }
+        i += 1
+    }
+    if o.server == "" { fail Usage { text: "runner needs --server" } }
+    o
 }
 
 priv fn read_run(args: [str]) -> RunOptions fails { Usage } {

@@ -1,0 +1,25 @@
+/// The server: accounts, pipelines, builds, the work for runners, and the pages.
+Package {
+    name: "yard.web"
+    deps: [
+        Dep { name: "yard.core", caps: [] }
+        Dep {
+            name: "bl"
+            source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", tag: "v0.22.0", path: "packages/core" }
+            caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bl.server"
+            source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", tag: "v0.22.0", path: "packages/server" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bl.db"
+            source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", tag: "v0.22.0", path: "packages/db" }
+            caps: [.Clock, .Net, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

@@ -1,0 +1,75 @@
+/// The values and functions of the browser. `web/start.js` has the other side.
+namespace browser
+
+pub extern service Browser {
+    fn text(of: [u8]) -> u32 = "page_text"
+    fn number(of: f64) -> u32 = "page_number"
+    fn get(of: u32, name: [u8]) -> u32 = "page_get"
+    fn set(of: u32, name: [u8], to: u32) = "page_set"
+    fn call(of: u32, name: [u8], given: [u32]) -> u32 = "page_call"
+    fn make(name: [u8], given: [u32]) -> u32 = "page_make"
+    fn on(what: u32, kept: u32) -> u32 = "page_on"
+    fn truthy(of: u32) -> u32 = "page_is"
+    fn amount(of: u32) -> f64 = "page_amount"
+    fn long(of: u32) -> u32 = "page_long"
+    fn read(of: u32, mut into: [u8]) = "page_read"
+}
+
+/// A value of the browser. It is valid until the event is over. What is needed later goes into the `kept` of `on`.
+@derive(Copy)
+pub struct Js { at: u32 }
+
+/// `undefined` and `null`. Reading from it or calling it gives nothing again.
+pub const NOTHING: Js = Js { at: 0 }
+pub const WINDOW: Js = Js { at: 1 }
+
+pub fn js(text: str) -> Js needs { Browser } { Js { at: Browser.text(std.bytes.of_str(text)) } }
+pub fn js_number(n: f64) -> Js needs { Browser } { Js { at: Browser.number(n) } }
+pub fn js_bool(yes: bool) -> Js needs { Browser } { js_number(if yes { 1.0 } else { 0.0 }) }
+
+priv fn places(given: [Js]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for g in given { out.push(g.at) }
+    out
+}
+
+/// `new name(...given)`
+pub fn make(name: str, given: [Js]) -> Js needs { Browser } { Js { at: Browser.make(std.bytes.of_str(name), places(given)) } }
+
+/// A function for the browser. When it is called, `run` gets `what`, `kept` and the first argument.
+pub fn on(what: u32, kept: Js) -> Js needs { Browser } { Js { at: Browser.on(what, kept.at) } }
+
+pub fn Js.get(v: Js, name: str) -> Js needs { Browser } { if v.at == 0 { NOTHING } else { Js { at: Browser.get(v.at, std.bytes.of_str(name)) } } }
+pub fn Js.set(v: Js, name: str, to: Js) needs { Browser } { if v.at != 0 { Browser.set(v.at, std.bytes.of_str(name), to.at) } }
+pub fn Js.call(v: Js, name: str, given: [Js]) -> Js needs { Browser } {
+    if v.at == 0 { NOTHING } else { Js { at: Browser.call(v.at, std.bytes.of_str(name), places(given)) } }
+}
+pub fn Js.there(v: Js) -> bool { v.at != 0 }
+/// Whether JavaScript takes the value for true.
+pub fn Js.yes(v: Js) -> bool needs { Browser } { v.at != 0 && Browser.truthy(v.at) != 0 }
+pub fn Js.amount(v: Js) -> f64 needs { Browser } { if v.at == 0 { 0.0 } else { Browser.amount(v.at) } }
+pub fn Js.text(v: Js) -> str needs { Browser } {
+    if v.at == 0 { return "" }
+    let bytes = Vec.zeroed_u8(Browser.long(v.at).to_u64())
+    Browser.read(v.at, mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+/// The elements of a list of the browser.
+pub fn Js.each(v: Js) -> Vec<Js> needs { Browser } {
+    let out: Vec<Js> = []
+    for i in 0..v.get("length").amount().to_u64() { out.push(v.get("$i")) }
+    out
+}
+
+// ── The document ──
+
+pub fn document() -> Js needs { Browser } { WINDOW.get("document") }
+pub fn root() -> Js needs { Browser } { document().get("documentElement") }
+/// The first element inside `v`, all of them, the nearest around it, and whether it is one itself.
+pub fn Js.one(v: Js, selector: str) -> Js needs { Browser } { v.call("querySelector", [js(selector)]) }
+pub fn Js.many(v: Js, selector: str) -> Vec<Js> needs { Browser } { v.call("querySelectorAll", [js(selector)]).each() }
+pub fn Js.around(v: Js, selector: str) -> Js needs { Browser } { v.call("closest", [js(selector)]) }
+pub fn Js.matches(v: Js, selector: str) -> bool needs { Browser } { v.call("matches", [js(selector)]).yes() }
+pub fn Js.has(v: Js, attribute: str) -> bool needs { Browser } { v.call("hasAttribute", [js(attribute)]).yes() }
+pub fn Js.class(v: Js, name: str, there: bool) needs { Browser } { let _ = v.get("classList").call("toggle", [js(name), js_bool(there)]) }
+pub fn Js.listen(v: Js, event: str, what: u32) needs { Browser } { let _ = v.call("addEventListener", [js(event), on(what, NOTHING)]) }

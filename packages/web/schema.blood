@@ -1,0 +1,23 @@
+/// The tables. Times are milliseconds since 1970, and 0 or an empty text means that there is none.
+namespace yard.web
+
+pub fn migrations() -> bl.db.Migrations {
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }] }
+}
+
+priv const FIRST: str = r#"
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, expires_ms INTEGER NOT NULL);
+CREATE TABLE refused (at_ms INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE INDEX refused_at ON refused (at_ms);
+CREATE TABLE tokens (id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, queue TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE pipelines (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, repo TEXT NOT NULL, default_branch TEXT NOT NULL, path TEXT NOT NULL, queue TEXT NOT NULL, hook TEXT NOT NULL, next_number INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE builds (id INTEGER PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines (id) ON DELETE CASCADE, number INTEGER NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL, commit_sha TEXT NOT NULL, branch TEXT NOT NULL, message TEXT NOT NULL, author TEXT NOT NULL, definition TEXT NOT NULL, created_by TEXT NOT NULL, cancel_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL DEFAULT 0, finished_ms INTEGER NOT NULL DEFAULT 0, UNIQUE (pipeline_id, number));
+CREATE INDEX builds_state ON builds (state, id);
+CREATE TABLE runners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, queue TEXT NOT NULL, isolation TEXT NOT NULL, system TEXT NOT NULL, version TEXT NOT NULL, seen_ms INTEGER NOT NULL, UNIQUE (queue, name));
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, build_id INTEGER NOT NULL REFERENCES builds (id) ON DELETE CASCADE, place INTEGER NOT NULL, step TEXT NOT NULL, label TEXT NOT NULL, queue TEXT NOT NULL, system TEXT NOT NULL, isolation TEXT NOT NULL, on_host INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', happened TEXT NOT NULL DEFAULT '', advice TEXT NOT NULL DEFAULT '', command TEXT NOT NULL DEFAULT '', error_line INTEGER NOT NULL DEFAULT 0, runner TEXT NOT NULL DEFAULT '', lease TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0, log_bytes INTEGER NOT NULL DEFAULT 0, log_raw INTEGER NOT NULL DEFAULT 0, log_lines INTEGER NOT NULL DEFAULT 0, out_bytes INTEGER NOT NULL DEFAULT 0, queued_ms INTEGER NOT NULL DEFAULT 0, started_ms INTEGER NOT NULL DEFAULT 0, prepare_ms INTEGER NOT NULL DEFAULT 0, run_ms INTEGER NOT NULL DEFAULT 0, finished_ms INTEGER NOT NULL DEFAULT 0, UNIQUE (build_id, place));
+CREATE INDEX jobs_state ON jobs (state, id);
+CREATE INDEX jobs_lease ON jobs (lease);
+CREATE TABLE chunks (job_id INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE, at INTEGER NOT NULL, bytes INTEGER NOT NULL, first_line INTEGER NOT NULL, lines INTEGER NOT NULL, PRIMARY KEY (job_id, at));
+CREATE TABLE deliveries (id TEXT PRIMARY KEY, pipeline_id INTEGER NOT NULL REFERENCES pipelines (id) ON DELETE CASCADE, received_ms INTEGER NOT NULL);
+"#

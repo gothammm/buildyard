@@ -1,0 +1,283 @@
+/// The pages. Everything that a person, a commit or a program wrote goes through `e`.
+namespace yard.web
+
+pub fn e(s: str) -> str { bl.escape_html(s) }
+
+priv fn rows_path(rows: [str]) -> str {
+    let d = ""
+    for y in 0..rows.len() { let r = std.bytes.of_str(rows[y]); for x in 0..r.len() { if r[x] == '#' { d.push("M$x ${y}h1v1h-1z") } } }
+    d
+}
+
+/// The pixel icon of a state, 8 by 8.
+pub fn icon(state: str) -> str {
+    let rows: [str; 8] = match state {
+        "passed" => ["........", ".......#", "......##", "#....##.", "##..##..", ".####...", "..##....", "........"]
+        "failed" => ["##....##", "###..###", ".######.", "..####..", "..####..", ".######.", "###..###", "##....##"]
+        "running" | "canceling" => ["..####..", ".#....#.", "#......#", "#......#", "........", "........", "........", "........"]
+        "queued" => ["........", "........", "........", "##.##.##", "##.##.##", "........", "........", "........"]
+        "skipped" => ["........", "#..#..##", "##.##.##", "########", "########", "##.##.##", "#..#..##", "........"]
+        "canceled" => ["........", "........", "........", ".######.", ".######.", "........", "........", "........"]
+        _ => ["##.##.##", "#......#", "........", "#......#", "#......#", "........", "#......#", "##.##.##"]
+    }
+    "<svg class=\"icon ${e(state)}\" viewBox=\"0 0 8 8\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"${rows_path(rows)}\"/></svg>"
+}
+
+priv const LOGO: str = "<svg viewBox=\"0 0 12 12\" width=\"24\" height=\"24\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"var(--accent)\"><path opacity=\".5\" d=\"M3 0h6v5h-6z\"/><path d=\"M0 7h5v5h-5zM7 7h5v5h-5z\"/></svg>"
+
+pub fn word(state: str) -> str {
+    match state { "passed" => "Passed", "failed" => "Failed", "running" => "Running", "queued" => "Queued", "waiting" => "Waiting", "skipped" => "Skipped", "canceling" => "Canceling", _ => "Canceled" }
+}
+
+priv fn status(state: str) -> str { "<span class=\"status ${e(state)}\">${icon(state)}${word(state)}</span>" }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `1:47`, or `1:02:03` from an hour on.
+pub fn clock(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+/// A time that goes on counts up in the page.
+priv fn timer(from: i64, to: i64, now: i64) -> str {
+    if from == 0 { "" } else if to > 0 { "<time>${clock(to - from)}</time>" } else { "<time data-since=\"${now - from}\">${clock(now - from)}</time>" }
+}
+
+priv fn ago(ms: i64, now: i64) -> str {
+    let m = (now - ms) / 60_000
+    if m < 1 { "just now" } else if m < 60 { "$m min ago" } else if m < 1_440 { "${m / 60} h ago" } else if m < 2_880 { "yesterday" } else { "${m / 1_440} days ago" }
+}
+
+pub struct Shell { pub title: str, pub name: str, pub here: str, pub live: str = "", pub theme: str = "" }
+
+/// A whole page. Without a name nobody is logged in, and there is no navigation.
+pub fn page(s: Shell, body: str) -> str {
+    let nav = ""
+    for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
+    let bar = if s.name == "" { "" } else { "<header class=\"bar\"><a class=\"home\" href=\"/\">$LOGO<b>Buildyard</b></a><nav>$nav</nav><span class=\"me\">${e(s.name)}</span></header>" }
+    "<!doctype html><html lang=\"en\"${if s.theme == "" { "" } else { " data-theme=\"${s.theme}\"" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${e(s.title)} · Buildyard</title><link rel=\"icon\" href=\"/files/icon.svg\"><link rel=\"preload\" href=\"/files/head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"/files/style.css?v=${version()}\"><script type=\"module\" src=\"/files/start.js?v=${version()}\"></script></head><body>$bar<main${if s.live == "" { "" } else { " data-live=\"${e(s.live)}\"" }}>$body</main></body></html>"
+}
+
+/// A button that shows what it does while it works, in the same space.
+pub fn button(label: str, busy: str, tone: str) -> str { "<button class=\"$tone\"><span>$label</span><span class=\"busy\">${icon("running")}$busy</span></button>" }
+
+priv fn token(csrf: str) -> str { "<input type=\"hidden\" name=\"csrf_token\" value=\"${e(csrf)}\">" }
+
+priv fn problem(why: str) -> str { if why == "" { "" } else { "<p class=\"bad\" role=\"alert\">${e(why)}</p>" } }
+
+priv fn field(label: str, name: str, value: str, more: str, hint: str = "") -> str {
+    "<label><span>$label</span><input name=\"$name\" value=\"${e(value)}\" $more>${if hint == "" { "" } else { "<small>$hint</small>" }}</label>"
+}
+
+pub fn login_page(name: str, why: str, back: str) -> str {
+    page(Shell { title: "Log in", name: "", here: "" }, "<div class=\"login box\"><div class=\"home\">$LOGO<b>Buildyard</b></div><form method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"back\" value=\"${e(back)}\">${field("Name", "name", name, "required autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autofocus")}${field("Password", "password", "", "type=\"password\" required autocomplete=\"current-password\"")}${problem(why)}<div class=\"actions\">${button("Log in", "Logging in", "primary")}</div></form></div>")
+}
+
+priv fn heading(title: str, actions: str, facts: str) -> str { "<div class=\"head\" data-part=\"head\"><div class=\"title\"><h1>$title</h1><div class=\"actions\">$actions</div></div>${if facts == "" { "" } else { "<div class=\"facts\">$facts</div>" }}</div>" }
+
+priv fn title_of(b: Build) -> str {
+    let lines = b.message.lines()
+    if lines.is_empty() || lines[0].trim() == "" { "Build ${b.number}" } else { lines[0].clone() }
+}
+
+priv fn build_row(p: Pipeline, b: Build, now: i64) -> str {
+    "<a class=\"row\" href=\"/p/${p.slug}/${b.number}\">${status(b.state)}<span class=\"what\"><b>${e(title_of(b))}</b><small>#${b.number} · ${e(b.branch)}${if b.commit_sha == "" { "" } else { " · <code>${e(b.commit_sha[0..7].clone())}</code>" }}${if b.author == "" { "" } else { " · ${e(b.author)}" }}</small></span><span class=\"when\">${timer(b.started_ms, b.finished_ms, now)}<small>${ago(b.created_ms, now)}</small></span></a>"
+}
+
+pub fn home_page(s: Shell) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    let list = ""
+    for p in pipelines()? {
+        let last = builds(p.id, 1)?
+        list.push("<a class=\"row\" href=\"/p/${p.slug}\">")
+        if last.is_empty() { list.push("<span class=\"status waiting\">${icon("waiting")}No builds</span><span class=\"what\"><b>${e(p.name)}</b><small>${e(p.repo)}</small></span>") } else {
+            let b = last[0].clone()
+            list.push("${status(b.state)}<span class=\"what\"><b>${e(p.name)}</b><small>#${b.number} · ${e(title_of(b))}</small></span><span class=\"when\">${timer(b.started_ms, b.finished_ms, now)}<small>${ago(b.created_ms, now)}</small></span>")
+        }
+        list.push("</a>")
+    }
+    if list == "" { list = "<div class=\"empty\"><b>No pipelines yet</b><p>A pipeline builds one Git repository that has a file .buildyard/pipeline.yml.</p></div>" }
+    page(s, "${heading("Pipelines", "<a class=\"button primary\" href=\"/new\">Add pipeline</a>", "")}<div class=\"box list\" data-part=\"list\">$list</div>")
+}
+
+pub struct NewForm { pub name: str = "", pub repo: str = "", pub branch: str = "main", pub queue: str = "default", pub why: str = "" }
+
+pub fn new_page(s: Shell, csrf: str, f: NewForm, local: bool) -> str {
+    page(s, "${heading("Add pipeline", "", "")}<form class=\"box form\" method=\"post\" action=\"/new\">${token(csrf)}${field("Name", "name", f.name, "required maxlength=\"60\" autofocus")}${field("Repository", "repo", f.repo, "required maxlength=\"500\" spellcheck=\"false\" autocapitalize=\"none\"", if local { "An address that starts with https:// or git@, or the full path of a folder on this computer" } else { "An address that starts with https:// or git@. The runner needs access to it" })}${field("Default branch", "branch", f.branch, "required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"")}${field("Queue", "queue", f.queue, "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"", "Runners with a token for this queue take its jobs")}${problem(f.why)}<div class=\"actions\">${button("Add pipeline", "Adding", "primary")}<a class=\"button quiet\" href=\"/\">Cancel</a></div></form>")
+}
+
+pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    let list = ""
+    for b in builds(p.id, 50)? { list.push(build_row(p, b, now)) }
+    if list == "" { list = "<div class=\"empty\"><b>No builds yet</b><p>Start one here, or push to the repository after you added the webhook.</p></div>" }
+    let start = "<form class=\"start\" method=\"post\" action=\"/p/${p.slug}/start\">${token(csrf)}<label><span>Branch</span><input name=\"branch\" value=\"${e(p.default_branch)}\" required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"></label>${button("Start build", "Starting", "primary")}</form>"
+    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}<div class=\"box form\">$start${problem(why)}</div><div class=\"box list\" data-part=\"list\">$list</div><details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>")
+}
+
+// ── One build ──
+
+priv struct Card { x: i64, y: i64 }
+
+priv const WIDE: i64 = 250
+priv const GAP: i64 = 72
+priv const HIGH: i64 = 72
+priv const STEP: i64 = 96
+
+priv fn sub(j: Job, steps: Vec<yard.core.Step>) -> str {
+    match j.state {
+        "waiting" => { let n = if j.place >= 0 { steps[j.place.to_u64()].depends_on.len() } else { 0 }; if n == 1 { "Waits for 1 step" } else { "Waits for $n steps" } }
+        "queued" => "Waits for a runner"
+        "skipped" => match j.reason { "branch" => "Not for this branch", "environment" => "Environments come later", "approval" => "Approvals come later", _ => "A step before it failed" }
+        "canceled" => if j.runner == "" { "Did not start" } else { j.runner.clone() }
+        _ => j.runner.clone()
+    }
+}
+
+/// The jobs that this one waits for. Without any, it is the one that loads the pipeline.
+priv fn sources(j: Job, steps: Vec<yard.core.Step>) -> Vec<u64> {
+    if j.place < 0 { return [] }
+    let from: Vec<u64> = [d + 1 for d in steps[j.place.to_u64()].depends_on]
+    if from.is_empty() { from.push(0) }
+    from
+}
+
+/// The steps from left to right, each after those that it waits for, with pipes between them.
+priv fn pipes(base: str, all: Vec<Job>, steps: Vec<yard.core.Step>, chosen: i64, now: i64) -> str {
+    let columns: Vec<Vec<u64>> = []
+    let at: Vec<u64> = []
+    for j in all {
+        let c: u64 = 0
+        if j.place >= 0 { c = 1; for d in steps[j.place.to_u64()].depends_on { c = std.num.max(c, at[d + 1] + 1) } }
+        at.push(c)
+        while columns.len() <= c { columns.push([]) }
+        columns[c].push(at.len() - 1)
+    }
+    let most: i64 = 1
+    for c in columns { most = std.num.max(most, c.len().to_i64()) }
+    let high = most * STEP - 24
+    let cards: Vec<Card> = [Card { x: 0, y: 0 } for _ in all]
+    for c in 0..columns.len() { for r in 0..columns[c].len() { cards[columns[c][r]] = Card { x: c.to_i64() * (WIDE + GAP), y: (high - (columns[c].len().to_i64() * STEP - 24)) / 2 + r.to_i64() * STEP } } }
+    let wide = columns.len().to_i64() * (WIDE + GAP) - GAP
+    let open = ""
+    let done = ""
+    // Before each column, every step that something there waits for has a lane of its own, so that pipes do not run together.
+    let lanes: Vec<Vec<u64>> = [[] for _ in columns]
+    for i in 0..all.len() { for f in sources(all[i], steps) { if !lanes[at[i]].contains(f) { lanes[at[i]].push(f) } } }
+    for i in 0..all.len() {
+        let from = sources(all[i], steps)
+        for f in from {
+            let y1 = cards[f].y + HIGH / 2
+            let y2 = cards[i].y + HIGH / 2
+            let many = lanes[at[i]].len().to_i64()
+            let lane: i64 = 0
+            for k in 0..lanes[at[i]].len() { if lanes[at[i]][k] == f { lane = k.to_i64() } }
+            let mid = cards[i].x - GAP / 2 + if many < 2 { 0 } else { (2 * lane - many + 1) * std.num.min(8, 24 / (many - 1)) }
+            let path = if y1 == y2 { "M${cards[f].x + WIDE} ${y1}H${cards[i].x}" } else { "M${cards[f].x + WIDE} ${y1}H${mid}V${y2}H${cards[i].x}" }
+            if all[f].state == "passed" && all[i].state != "waiting" && all[i].state != "skipped" && all[i].state != "canceled" { done.push(path) } else { open.push(path) }
+        }
+    }
+    let out = "<div class=\"scroll\" data-part=\"pipes\"><div class=\"pipes\" style=\"width:${wide}px;height:${high}px\"><svg width=\"$wide\" height=\"$high\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"none\" stroke-width=\"8\"><path class=\"open\" d=\"$open\"/><path class=\"done\" d=\"$done\"/></svg>"
+    for i in 0..all.len() {
+        let j = all[i].clone()
+        let time = if j.started_ms == 0 { "" } else if j.finished_ms > 0 { "<time>${clock(if j.run_ms > 0 { j.run_ms } else { j.finished_ms - j.started_ms })}</time>" } else { timer(j.started_ms, 0, now) }
+        out.push("<a class=\"card ${e(j.state)}\" style=\"left:${cards[i].x}px;top:${cards[i].y}px\" href=\"$base?step=${e(j.step)}\"${if j.id == chosen { " aria-current=\"true\"" } else { "" }}><span class=\"name\">${icon(j.state)}<b>${e(j.label)}</b></span><span class=\"sub\"><span><i class=\"hidden\">${word(j.state)}. </i>${e(sub(j, steps))}</span>$time</span></a>")
+    }
+    out.push("</div></div>")
+    out
+}
+
+/// A line of a log with its colours. All other codes were left out by the runner.
+pub fn coloured(line: str) -> str {
+    let out = ""
+    let open = false
+    let first = true
+    for piece in line.split("\x1b[") {
+        let part = piece.clone()
+        if first { first = false; out.push(e(part)); continue }
+        let m = part.find("m") ?? part.len()
+        let class = ""
+        for code in part[0..m].clone().split(";") { match code { "1" => class.push(" b"), "2" | "90" => class.push(" dim"), "31" | "91" => class.push(" red"), "32" | "92" => class.push(" green"), "33" | "93" => class.push(" yellow"), "34" | "36" | "94" | "96" => class.push(" blue"), _ => {} } }
+        if open { out.push("</s>"); open = false }
+        if class != "" { out.push("<s class=\"${class.trim()}\">"); open = true }
+        if m < part.len() { out.push(e(part[m + 1..].clone())) }
+    }
+    if open { out.push("</s>") }
+    out
+}
+
+pub fn rows(lines: Vec<(i64, str)>, wrong: i64) -> str {
+    let out = ""
+    for l in lines { out.push("<div${if l.0 == wrong { " class=\"cause\"" } else { "" }}><i>${l.0}</i><span>${coloured(l.1)}</span></div>") }
+    out
+}
+
+/// How many lines the page can show. Browsers cannot make a box higher, and the download has all.
+priv const MOST_LINES: i64 = 700_000
+
+priv fn failure(p: Pipeline, j: Job, steps: Vec<yard.core.Step>) -> str {
+    if j.state != "failed" { return "<div data-part=\"failure\"></div>" }
+    let out = "<div data-part=\"failure\"><section class=\"box failure\"><h2>${icon("failed")}<b>${e(j.label)}</b><code>${e(j.reason)}</code></h2><div class=\"said\">"
+    for line in j.happened.lines() { out.push("<p>${e(line)}</p>") }
+    if j.error_line > 0 { out.push("<p>Log line ${j.error_line} is the first that looks like an error.</p>") }
+    out.push("<p class=\"advice\">${e(j.advice)}</p></div><dl>")
+    if j.command != "" { out.push("<div><dt>Command</dt><dd><code>${e(j.command)}</code></dd></div>") }
+    if j.place >= 0 && steps[j.place.to_u64()].run_line > 0 { out.push("<div><dt>Defined in</dt><dd><code>${e(p.path)}:${steps[j.place.to_u64()].run_line}</code></dd></div>") }
+    if j.runner != "" { out.push("<div><dt>Ran on</dt><dd>${e(j.runner)}</dd></div>") }
+    out.push("</dl></section></div>")
+    out
+}
+
+pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Fs } fails { bl.Fail } {
+    let now = now_ms()
+    let all = jobs(b.id)?
+    let steps = steps_of(b)
+    let chosen = all[0].clone()
+    if step != "" {
+        let found = false
+        for j in all { if j.step == step { chosen = j.clone(); found = true } }
+        if !found { fail bl.Fail.NotFound }
+    } else {
+        // What a person wants to see: the failure, else what runs, else the last that ran.
+        let best: i64 = -1
+        for j in all {
+            let worth: i64 = match j.state { "failed" => 3, "running" => 2, "passed" | "canceled" => if j.started_ms > 0 { 1 } else { 0 }, _ => 0 }
+            if worth > best || (worth == best && worth == 1) { best = worth; chosen = j.clone() }
+        }
+    }
+    let base = "/p/${p.slug}/${b.number}"
+    let act = if b.finished_ms == 0 { if b.cancel_ms > 0 { "<button class=\"danger\" disabled><span>Canceling</span></button>" } else { "<form method=\"post\" action=\"$base/cancel\">${token(csrf)}${button("Cancel build", "Canceling", "danger")}</form>" } } else { "<form method=\"post\" action=\"$base/rebuild\">${token(csrf)}${button("Rebuild", "Starting", "primary")}</form>" }
+    let download = if chosen.log_lines > 0 { "<a class=\"button quiet\" href=\"/jobs/${chosen.id}/log\" download>Download log</a>" } else { "" }
+    let facts = "${status(b.state)}${timer(b.started_ms, b.finished_ms, now)}<a href=\"/p/${p.slug}\"><code>${e(p.slug)} #${b.number}</code></a><code>${e(b.branch)}</code>${if b.commit_sha == "" { "" } else { "<code>${e(b.commit_sha[0..7].clone())}</code>" }}<span>${e(b.author)}</span>"
+    let lines = std.num.min(chosen.log_lines, MOST_LINES)
+    let from = std.num.max(if chosen.error_line > 0 { chosen.error_line - 60 } else { lines - 199 }, 1)
+    let log = if chosen.log_lines == 0 { "<div class=\"empty\" data-job=\"${chosen.id}\"><p>${if chosen.state == "running" { "No output yet" } else if chosen.started_ms == 0 { e(sub(chosen, steps)) } else { "This step wrote nothing" }}</p></div>" }
+        else { "<div class=\"log\" tabindex=\"0\" role=\"region\" aria-label=\"Log of ${e(chosen.label)}\" data-job=\"${chosen.id}\" data-lines=\"$lines\" data-wrong=\"${chosen.error_line}\"><div class=\"space\" style=\"height:${lines * 24}px\"><div class=\"rows\" data-from=\"$from\" style=\"transform:translateY(${(from - 1) * 24}px)\">${rows(read_log(data, chosen.id, from, 200)?, chosen.error_line)}</div></div></div>" }
+    page(s, "${heading(e(title_of(b)), "$download$act", facts)}${pipes(base, all, steps, chosen.id, now)}${failure(p, chosen, steps)}<section class=\"box\"><h2 data-part=\"panel\">${icon(chosen.state)}<b>${e(chosen.label)}</b><span>${e(chosen.runner)}</span></h2><div data-part=\"log\">$log</div></section>")
+}
+
+@derive(sql.Row)
+priv struct Runner { name: str, queue: str, isolation: str, system: str, version: str, seen_ms: i64 }
+
+pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    let list = ""
+    for r in rows_of<Runner>("SELECT name, queue, isolation, system, version, seen_ms FROM runners WHERE seen_ms > ? ORDER BY name", [sql.int(now - 7 * DAY_MS)])? {
+        let on = now - r.seen_ms < 60_000
+        list.push("<div class=\"row\"><span class=\"status ${if on { "passed" } else { "canceled" }}\">${icon(if on { "passed" } else { "canceled" })}${if on { "Online" } else { "Offline" }}</span><span class=\"what\"><b>${e(r.name)}</b><small>Queue ${e(r.queue)} · ${e(r.system)} · ${match r.isolation { "gvisor" => "gVisor sandbox", "container" => "Docker container", _ => "no Docker" }}</small></span><span class=\"when\"><small>${ago(r.seen_ms, now)}</small></span></div>")
+    }
+    if list == "" { list = "<div class=\"empty\"><b>No runners yet</b><p>A runner is a machine with Docker that runs the steps. Make a token, then start one there.</p></div>" }
+    let keys = ""
+    for t in tokens()? { keys.push("<div class=\"row\"><span class=\"what\"><b>${e(t.name)}</b><small>Queue ${e(t.queue)} · made ${ago(t.created_ms, now)}</small></span><form method=\"post\" action=\"/tokens/${t.id}/remove\">${token(csrf)}${button("Delete", "Deleting", "danger")}</form></div>") }
+    let shown = if made == "" { "" } else { "<section class=\"box form\"><h2><b>New token</b></h2><p>It is shown only now. Save it in a file on the machine of the runner.</p><label><span>Token</span><input readonly value=\"${e(made)}\"></label><label><span>Start the runner</span><input readonly value=\"buildyard runner --server ${e(url)} --token-file FILE\"></label></section>" }
+    page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div><section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>")
+}
+
+pub fn settings_page(s: Shell, csrf: str, why: str, done: bool) -> str {
+    let themes = ""
+    for t in [("", "System"), ("light", "Light"), ("dark", "Dark")] { themes.push("<button name=\"theme\" value=\"${t.0}\" class=\"quiet\" aria-pressed=\"${s.theme == t.0}\"><span>${t.1}</span></button>") }
+    page(s, "${heading("Settings", "<form method=\"post\" action=\"/logout\">${token(csrf)}${button("Log out", "Logging out", "quiet")}</form>", "")}<section class=\"box\"><h2><b>Appearance</b></h2><form class=\"form\" method=\"post\" action=\"/theme\">${token(csrf)}<div class=\"actions\">$themes</div></form></section><section class=\"box\"><h2><b>Password</b></h2><form class=\"form\" method=\"post\" action=\"/password\">${token(csrf)}${field("Current password", "old", "", "type=\"password\" required autocomplete=\"current-password\"")}${field("New password", "new", "", "type=\"password\" required minlength=\"12\" autocomplete=\"new-password\"", "At least 12 characters")}${problem(why)}${if done { "<p role=\"status\">Your password is changed.</p>" } else { "" }}<div class=\"actions\">${button("Change password", "Changing", "primary")}</div></form></section>")
+}
+
+pub fn problem_page(s: Shell, title: str, text: str) -> str { page(s, "${heading(title, "", "")}<div class=\"box empty\"><p>$text</p><a class=\"button quiet\" href=\"/\">Pipelines</a></div>") }

@@ -1,0 +1,10 @@
+/// Takes jobs from a server, runs them in sandboxes of this machine, and reports.
+Package {
+    name: "yard.runner"
+    deps: [
+        Dep { name: "yard.core", caps: [] }
+        Dep { name: "yard.run" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

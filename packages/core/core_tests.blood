@@ -121,6 +121,7 @@ test "causes are told apart" {
     assert cause_of(137, true, step).words().code == "oom"
     assert cause_of(255, false, step) == .Exit { status: 255 }
     assert error_line(["ok a", "  FAIL b", "error"]) == .Some(1)
+    assert error_line(["$$ echo error: no", "error: yes"]) == .Some(1)
     assert error_line(["fine"]) == .None
 }
 

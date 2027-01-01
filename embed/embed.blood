@@ -1,0 +1,24 @@
+namespace embed
+
+priv const FILES: [(str, str, str); 7] = [
+    ("start.js", "start.js", "text/javascript; charset=utf-8")
+    ("style.css", "style.css", "text/css; charset=utf-8")
+    ("icon.svg", "icon.svg", "image/svg+xml")
+    ("page.wasm", "page.wasm", "application/wasm")
+    ("head.woff2", "fonts/head.woff2", "font/woff2")
+    ("body.woff2", "fonts/body.woff2", "font/woff2")
+    ("mono.woff2", "fonts/mono.woff2", "font/woff2")
+]
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let all: Vec<u8> = []
+    let out = "/// Written by `embed` from `web/`. Do not change it by hand.\nnamespace yard.web\n\n/// The type and the content, as base64.\npriv fn asset(name: str) -> Option<(str, str)> {\n    match name {\n"
+    for f in FILES {
+        let bytes = std.sys.Fs.read("web/${f.1}")?
+        for b in bytes { all.push(b) }
+        out.push("        \"${f.0}\" => .Some((\"${f.2}\", \"${std.enc.base64_str(bytes, .Standard)}\"))\n")
+    }
+    let id = std.enc.hex_32(std.crypto.sha256(all))
+    out.push("        _ => .None\n    }\n}\n\n/// Changes with the files, so that browsers can keep them for ever.\npriv fn version() -> str { \"${id[0..12]}\" }\n")
+    std.sys.Fs.write_atomic("packages/web/assets.blood", std.bytes.of_str(out))?
+}

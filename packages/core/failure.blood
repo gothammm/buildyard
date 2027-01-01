@@ -14,6 +14,13 @@ pub enum Cause {
     SandboxStart { said: str }
     SandboxDenied { said: str }
     RunnerError { said: str }
+    CloneFailed { said: str }
+    ConfigMissing { path: str }
+    ConfigInvalid { said: str }
+    /// The runner could not reach the server for too long.
+    ServerUnreachable
+    RunnerLost
+    NoRunner { queue: str }
 }
 
 /// What people and agents see: a code that never changes, what happened, and what to do.
@@ -33,6 +40,12 @@ pub fn Cause.words(c: Cause) -> Words {
         .SandboxStart { said } => Words { code: "sandbox_start", happened: "The sandbox did not start: $said", advice: "The commands did not run. Check Docker on this machine." }
         .SandboxDenied { said } => Words { code: "sandbox_denied", happened: said.clone(), advice: "Ask for less in the step, or allow it on this machine." }
         .RunnerError { said } => Words { code: "runner_error", happened: said.clone(), advice: "This is a problem of the machine, not of the step." }
+        .CloneFailed { said } => Words { code: "clone_failed", happened: "Could not get the code: $said", advice: "Check the address of the repository and the branch, and that the runner may read it." }
+        .ConfigMissing { path } => Words { code: "config_missing", happened: "There is no $path in this commit.", advice: "Add it and push, then start a new build." }
+        .ConfigInvalid { said } => Words { code: "config_invalid", happened: said.clone(), advice: "Correct the pipeline file. buildyard validate checks it before you push." }
+        .ServerUnreachable => Words { code: "server_unreachable", happened: "The runner could not reach the server for 40 seconds and stopped the step.", advice: "Check the connection between runner and server, then rebuild." }
+        .RunnerLost => Words { code: "runner_lost", happened: "The runner stopped answering while the step was running.", advice: "Check that the runner is on, then rebuild." }
+        .NoRunner { queue } => Words { code: "no_runner", happened: "No runner of the queue $queue took the step within 24 hours.", advice: "Start a runner for this queue, then rebuild." }
     }
 }
 
@@ -48,9 +61,10 @@ pub fn cause_of(status: u64, out_of_memory: bool, step: Step) -> Cause {
     .Exit { status }
 }
 
-/// The first of `lines` that looks like an error, as a guess.
+/// The first of `lines` that looks like an error, as a guess. Lines with `$ ` are the commands themselves.
 pub fn error_line(lines: [str]) -> Option<u64> {
     for i in 0..lines.len {
+        if lines[i].starts_with("$$ ") { continue }
         let low = std.text.ascii_lower_str(lines[i])
         let t = low.trim()
         if t.starts_with("error") || t.starts_with("fail") || t.starts_with("fatal") || t.starts_with("panic") || t.starts_with("e: ") || t.contains("error:") || t.contains("error[") || t.contains("not found") || t.contains("assertion failed") || t.contains("traceback") { return .Some(i) }

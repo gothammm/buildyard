@@ -1,5 +1,12 @@
 /// Buildyard: a CI/CD tool that runs every step in a sandbox.
 Workspace {
-    members: ["packages/core", "packages/run", "app"]
+    members: ["packages/core", "packages/run", "packages/web", "packages/runner", "browser", "embed", "app"]
     toolchain: "0.0.28"
+    grants: [
+        // The HTTP stack: root certificates, sockets and timers.
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        // SQLite: the database file.
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
 }

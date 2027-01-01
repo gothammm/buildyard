@@ -27,6 +27,8 @@ pub enum Event {
 
 pub service View {
     fn show(e: Event)
+    /// Asked many times a second. `false` ends the run like an interrupt.
+    fn goes_on() -> bool { true }
 }
 
 pub struct Report {
@@ -83,7 +85,7 @@ pub fn run(p: yard.core.Pipeline, plan: Plan, mut states: Vec<yard.core.State>) 
     let cancel = false
     loop {
         let asked = std.sys.Signals.try_recv(signals) ?? .None
-        if asked.is_some() {
+        if asked.is_some() || (!cancel && !View.goes_on()) {
             cancel = true
             for j in mut jobs { stop(mut j, p.steps[j.step]); j.canceled = true }
         }

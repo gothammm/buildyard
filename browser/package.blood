@@ -1,0 +1,5 @@
+/// Runs the pages in the browser: busy buttons, new content and the log. It is built as WebAssembly.
+Package {
+    name: "browser"
+    ffi: Ffi { symbols: ["page_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

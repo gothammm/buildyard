@@ -1,0 +1,191 @@
+/// Runs the pages. They also work without it, apart from what changes by itself.
+namespace browser
+
+// What `page_run` is called for.
+priv const START: u32 = 0
+priv const SUBMIT: u32 = 1
+priv const SHOWN: u32 = 2
+priv const SECOND: u32 = 3
+priv const CHANGED: u32 = 4
+priv const LOGGED: u32 = 5
+priv const SCROLLED: u32 = 6
+priv const RENEW: u32 = 7
+priv const NEWER: u32 = 8
+priv const NEWER_TEXT: u32 = 9
+priv const ROWS: u32 = 10
+priv const ROWS_TEXT: u32 = 11
+priv const LOST: u32 = 12
+priv const ROWS_LOST: u32 = 13
+
+priv const LINE: f64 = 24.0
+/// Rows that are fetched at once, and how many of them are above the first that can be seen.
+priv const MANY: f64 = 400.0
+priv const ABOVE: f64 = 120.0
+
+/// The only door to the page. `event` is what the browser gives, `kept` is what was given to `on`.
+@export("page_run")
+pub fn page_run(what: u32, kept: u32, event: u32) needs { Browser } {
+    let k = Js { at: kept }
+    let e = Js { at: event }
+    match what {
+        START => start()
+        SUBMIT => busy(e)
+        // The browser can bring back a page as it was when it was left.
+        SHOWN => if e.get("persisted").yes() { let _ = WINDOW.get("location").call("reload", []) }
+        SECOND => for t in document().many("time[data-since]") {
+            let ms = t.get("dataset").get("since").amount() + 1000.0
+            t.get("dataset").set("since", js_number(ms))
+            t.set("textContent", js(clock(ms.to_u64() / 1000)))
+        }
+        // Many changes in a moment make one request.
+        CHANGED => if !root().has("data-soon") { let _ = root().call("setAttribute", [js("data-soon"), js("")]); let _ = WINDOW.call("setTimeout", [on(RENEW, NOTHING), js_number(300.0)]) }
+        RENEW => {
+            let _ = root().call("removeAttribute", [js("data-soon")])
+            then(WINDOW.call("fetch", [WINDOW.get("location").get("href")]), NEWER, LOST, NOTHING)
+        }
+        NEWER => if e.get("ok").yes() { then(e.call("text", []), NEWER_TEXT, LOST, NOTHING) }
+        NEWER_TEXT => renew(e.text())
+        LOGGED => {
+            let now = WINDOW.get("JSON").call("parse", [e.get("data")])
+            let log = document().one(".log")
+            if log.there() && log.get("dataset").get("job").text() == "${now.get("job").amount().to_u64()}" { grow(log, now.get("lines").amount()) }
+            else if document().one(".empty[data-job=\"${now.get("job").amount().to_u64()}\"]").there() { page_run(CHANGED, 0, 0) }
+        }
+        SCROLLED => fill(document().one(".log"))
+        ROWS => if e.get("ok").yes() { then(e.call("text", []), ROWS_TEXT, ROWS_LOST, k) } else { page_run(ROWS_LOST, kept, 0) }
+        ROWS_TEXT => {
+            let log = k.get("log")
+            let _ = log.call("removeAttribute", [js("data-wait")])
+            let rows = log.one(".rows")
+            rows.set("innerHTML", e)
+            rows.get("dataset").set("from", k.get("from"))
+            rows.get("dataset").set("had", k.get("had"))
+            rows.get("style").set("transform", js("translateY(${(k.get("from").amount() - 1.0) * LINE}px)"))
+            if log.has("data-end") { to_end(log) }
+            // It may have been scrolled on in the meantime.
+            fill(log)
+        }
+        ROWS_LOST => { let _ = k.get("log").call("removeAttribute", [js("data-wait")]) }
+        _ => {}
+    }
+}
+
+priv fn start() needs { Browser } {
+    document().listen("submit", SUBMIT)
+    WINDOW.listen("pageshow", SHOWN)
+    let _ = WINDOW.call("setInterval", [on(SECOND, NOTHING), js_number(1000.0)])
+    let live = document().one("main[data-live]")
+    if live.there() {
+        let events = make("EventSource", [live.get("dataset").get("live")])
+        events.listen("state", CHANGED)
+        events.listen("log", LOGGED)
+        // Also after the connection was lost: something may have changed in between.
+        events.listen("bl-open", CHANGED)
+        // When a runner is lost, only a request finds out.
+        let _ = WINDOW.call("setInterval", [on(CHANGED, NOTHING), js_number(20000.0)])
+    }
+    open_log()
+}
+
+priv fn open_log() needs { Browser } {
+    let log = document().one(".log")
+    if !log.there() { return }
+    log.listen("scroll", SCROLLED)
+    let wrong = log.get("dataset").get("wrong").amount()
+    if wrong > 0.0 { log.set("scrollTop", js_number((wrong - 6.0) * LINE)) } else { to_end(log) }
+    fill(log)
+}
+
+priv fn to_end(log: Js) needs { Browser } {
+    let _ = log.call("setAttribute", [js("data-end"), js("")])
+    log.set("scrollTop", log.get("scrollHeight"))
+}
+
+/// More lines are there. Who reads the end stays at the end, and who reads something else is not moved.
+priv fn grow(log: Js, lines: f64) needs { Browser } {
+    if lines <= log.get("dataset").get("lines").amount() { return }
+    log.get("dataset").set("lines", js_number(lines))
+    log.one(".space").get("style").set("height", js("${lines * LINE}px"))
+    if log.has("data-end") { log.set("scrollTop", log.get("scrollHeight")) }
+    fill(log)
+}
+
+/// Fetches the rows that can be seen, unless they are there or on their way.
+priv fn fill(log: Js) needs { Browser } {
+    if !log.there() { return }
+    let top = log.get("scrollTop").amount()
+    let high = log.get("clientHeight").amount()
+    let _ = log.call("toggleAttribute", [js("data-end"), js_bool(top + high >= log.get("scrollHeight").amount() - LINE * 2.0)])
+    if log.has("data-wait") { return }
+    let lines = log.get("dataset").get("lines").amount()
+    let first = floor(top / LINE) + 1.0
+    let last = std.num.min(first + floor(high / LINE) + 1.0, lines)
+    let rows = log.one(".rows")
+    let from = rows.get("dataset").get("from").amount()
+    let there = rows.get("childElementCount").amount()
+    if first >= from && last < from + there { return }
+    // The server had no more when it was asked with this many lines.
+    let want = std.num.max(first - ABOVE, 1.0)
+    if rows.get("dataset").get("had").amount() == lines && from == want { return }
+    let _ = log.call("setAttribute", [js("data-wait"), js("")])
+    let kept = make("Object", [])
+    kept.set("log", log)
+    kept.set("from", js_number(want))
+    kept.set("had", js_number(lines))
+    then(WINDOW.call("fetch", [js("/jobs/${log.get("dataset").get("job").text()}/rows?from=${want.to_u64()}&many=${MANY.to_u64()}")]), ROWS, ROWS_LOST, kept)
+}
+
+priv fn floor(x: f64) -> f64 { x.to_u64().to_f64() }
+
+priv fn clock(s: u64) -> str {
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Goes on with `what` when the browser has the result, or with `otherwise`.
+priv fn then(promise: Js, what: u32, otherwise: u32, kept: Js) needs { Browser } { let _ = promise.call("then", [on(what, kept), on(otherwise, kept)]) }
+
+/// The pressed button shows its progress, and no form can be sent twice.
+priv fn busy(e: Js) needs { Browser } {
+    let form = e.get("target")
+    if root().has("data-sent") { let _ = e.call("preventDefault", []); return }
+    let _ = root().call("setAttribute", [js("data-sent"), js("")])
+    let by = e.get("submitter")
+    by.class("works", true)
+    // A button that is off before the form is sent would not be part of it.
+    if by.has("name") { let _ = form.call("append", [hidden(by)]) }
+    let near = by.around(".actions")
+    for b in (if near.there() { near } else { form }).many("button") { b.set("disabled", js_bool(true)) }
+}
+
+priv fn hidden(by: Js) -> Js needs { Browser } {
+    let i = document().call("createElement", [js("input")])
+    i.set("type", js("hidden"))
+    i.set("name", by.get("name"))
+    i.set("value", by.get("value"))
+    i
+}
+
+/// Puts the newest version of each part in place. The log keeps its rows and its position while it is the same job.
+priv fn renew(html: str) needs { Browser } {
+    if root().has("data-sent") { return }
+    let next = make("DOMParser", []).call("parseFromString", [js(html), js("text/html")])
+    for old in document().many("[data-part]") {
+        let name = old.get("dataset").get("part").text()
+        let new = next.one("[data-part=\"$name\"]")
+        if !new.there() { continue }
+        if name == "log" {
+            let a = old.one(".log")
+            let b = new.one(".log")
+            if a.there() && b.there() && a.get("dataset").get("job").text() == b.get("dataset").get("job").text() { grow(a, b.get("dataset").get("lines").amount()); continue }
+            if old.get("innerHTML").text() != new.get("innerHTML").text() { let _ = old.call("replaceChildren", new.get("childNodes").each()); open_log() }
+            continue
+        }
+        if old.get("innerHTML").text() == new.get("innerHTML").text() { continue }
+        let focused = document().get("activeElement").get("href").text()
+        let left = old.get("scrollLeft")
+        let _ = old.call("replaceChildren", new.get("childNodes").each())
+        old.set("scrollLeft", left)
+        if focused != "" { for a in old.many("a") { if a.get("href").text() == focused { let _ = a.call("focus", []) } } }
+    }
+}
