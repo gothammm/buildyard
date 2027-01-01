@@ -55,7 +55,7 @@ test "pages need a login, and a wrong password does not give one" {
         assert get("/", key).status == 200 && get("/", key).body.contains("Blood rush")
         // Without the CSRF token, nothing changes.
         assert post("/p/blood-rush/start", "branch=main", key).status == 403
-        assert builds(got(pipeline("blood-rush")?)?.id, 5)?.len() == 0
+        assert builds(got(pipeline("blood-rush")?)?.id, "", 5)?.rows.len() == 0
         // A session is not a token of a runner.
         assert post("/api/runner/claim", "{}", key).status == 401
     }
@@ -127,7 +127,7 @@ test "a webhook needs its signature and starts one build for each delivery" {
         assert send(body, std.text.repeat("0", 64)) == 401
         assert send(body, sign) == 202
         assert send(body, sign) == 204
-        assert builds(p.id, 5)?.len() == 1
+        assert builds(p.id, "", 5)?.rows.len() == 1
     }
 }
 
@@ -213,7 +213,7 @@ test "a step of an environment waits for a person, and only the steps that name 
         assert got(build(p.id, b.number)?)?.state == "passed"
         // Neither the database nor the list of changes has the value.
         for v in variables(got(environment(p.id, "production")?)?.id)? { assert !v.sealed.contains(SECRET) && (v.secret == 0 || shown_value(SEALING, v)?.is_none()) }
-        for n in notes(Chosen {}, 50)? { assert !n.what.contains(SECRET) }
+        for n in notes(Chosen {}, "", 50)?.rows { assert !n.what.contains(SECRET) }
     }
 }
 
@@ -329,7 +329,7 @@ test "only a person in a browser can approve, and pages never show a secret" {
 
 /// The actions so far, the oldest first.
 priv fn actions(c: Chosen) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
-    let all = notes(c, 100)?
+    let all = notes(c, "", 100)?.rows
     let out: Vec<str> = []
     for i in 0..all.len() { out.push(all[all.len() - 1 - i].action.clone()) }
     std.text.join(out, " ")
@@ -353,7 +353,7 @@ test "every action is in the audit trail, once, with who did it" {
         assert actions(Chosen {})? == "access.token_added pipeline.added environment.added environment.secret_set environment.variable_set build.started approval.approved deploy.started deploy.passed build.canceled environment.changed environment.deleted access.token_deleted"
         assert actions(Chosen { who: "eve", group: "environment" })? == "environment.changed environment.deleted"
         assert actions(Chosen { group: "deploy", pipeline: "blood-rush" })? == "deploy.started deploy.passed" && actions(Chosen { pipeline: "other" })? == ""
-        assert notes(Chosen { group: "environment", who: "eve" }, 2)?[1].what == "Changed the environment production: branches from \"main release/*\" to \"main\""
+        assert notes(Chosen { group: "environment", who: "eve" }, "", 2)?.rows[1].what == "Changed the environment production: branches from \"main release/*\" to \"main\""
     }
 }
 
@@ -382,7 +382,7 @@ test "logins are in the audit trail, and what was typed is not" {
         assert actions(Chosen { group: "access" })? == "access.token_added access.user_added access.login_refused access.login_refused access.login access.logout"
         let again = log_in("ada", KEY, "")?
         let file = get("/audit/file", again)
-        assert file.status == 200 && !csv(notes(Chosen {}, 100)?).contains("typed-here") && !csv(notes(Chosen {}, 100)?).contains("wrong-password") && !csv(notes(Chosen {}, 100)?).contains(KEY)
+        assert file.status == 200 && !csv(notes(Chosen {}, "", 100)?.rows).contains("typed-here") && !csv(notes(Chosen {}, "", 100)?.rows).contains("wrong-password") && !csv(notes(Chosen {}, "", 100)?.rows).contains(KEY)
         assert get("/audit/file", "").status == 303 && get("/audit", "").status == 303
         // Strangers cause the refused ones, so these go after 90 days, and nothing else does.
         std.sys.Clock.Test.advance(std.time.Duration { ns: 91 * 86_400 * 1_000_000_000 })
@@ -394,4 +394,66 @@ test "logins are in the audit trail, and what was typed is not" {
 test "a spreadsheet does not run what is in the audit trail" {
     let n = Note { id: 1, at: "2027-01-01 00:00:00", who: "=cmd()", via: "page", action: "a.b", pipeline: "", what: "say \"hi\"" }
     assert csv([n]).ends_with("1,2027-01-01 00:00:00,\"'=cmd()\",\"page\",\"a.b\",\"\",\"say \"\"hi\"\"\"\r\n")
+}
+
+// ── Lists in parts ──
+
+priv fn ids(rows: Vec<Note>) -> str { std.text.join(["${n.id}" for n in rows], " ") }
+
+test "a list in parts shows every row once, also when new ones arrive, and the way back is the same" {
+    provide { World } {
+        let _ = ready()?
+        for i in 0..23 { record(Act { who: if i % 2 == 0 { "ada" } else { "eve" }, action: "build.started", what: "$i" })? }
+        let c = Chosen { group: "build" }
+        let one = notes(c, "", 10)?
+        assert one.rows.len() == 10 && one.newer == ""
+        record(Act { who: "ada", action: "build.started", what: "new" })?
+        let two = notes(c, one.older, 10)?
+        let three = notes(c, two.older, 10)?
+        assert three.rows.len() == 3 && three.older == ""
+        assert [n.what.clone() for n in two.rows][0] == "12" && three.rows[2].what == "0"
+        assert ids(notes(c, three.newer, 10)?.rows) == ids(two.rows)
+        // The new one is before the first part of then, so the way back ends with a full first part.
+        let first = notes(c, two.newer, 10)?
+        assert ids(first.rows) == ids(one.rows) || (first.rows.len() == 10 && first.rows[0].what == "new" && first.newer == "")
+        let eve = notes(Chosen { who: "eve", group: "build" }, "", 11)?
+        assert eve.rows.len() == 11 && eve.older == "" && eve.newer == ""
+        for bad in ["x", "o", "o1-2", "o1;DROP TABLE audit", "n9999999999999999999999"] { assert (try notes(c, bad, 10)) is .Err(_) }
+    }
+}
+
+test "rows with the same time are neither lost nor shown twice" {
+    provide { World } {
+        let (p, t) = ready()?
+        let x = production(p, 0)?
+        for c in ["a", "b", "c", "d", "e"] {
+            let _ = planned_with(p, t, "image: alpine\nsteps:\n  - key: go\n    run: a\n    environment: production\n", "main", c)?
+            let w = got(claim(t, ask("9$c"[1..2].clone()), SEALING)?)?
+            finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        }
+        let seen: Vec<i64> = []
+        let next = ""
+        loop {
+            let part = deployments(x.id, next, 2)?
+            for j in part.rows { assert !seen.contains(j.id); seen.push(j.id) }
+            if part.older == "" { break }
+            next = part.older.clone()
+        }
+        assert seen.len() == 5
+    }
+}
+
+test "programs get the same lists as JSON, and only with a session" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, _) = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        for _ in 0..3 { let _ = start(p, Start { branch: "main", source: "page", by: "ada" })? }
+        let key = log_in("ada", KEY, "")?
+        assert get("/api/pipelines/blood-rush/builds", "").status == 401 && get("/api/audit", "").status == 401
+        let a = get("/api/pipelines/blood-rush/builds?limit=2", key)
+        assert a.status == 200 && a.body.contains("\"number\":3") && a.body.contains("\"older\":\"o2\"") && !a.body.contains("\"number\":1,")
+        assert get("/api/pipelines/blood-rush/builds?limit=2&cursor=o2", key).body.contains("\"number\":1,")
+        assert get("/api/audit?limit=1", key).body.contains("access.login")
+        for bad in ["limit=0", "limit=101", "limit=x", "cursor=zz"] { assert get("/api/audit?$bad", key).status == 400 || get("/api/audit?$bad", key).status == 422 }
+    }
 }

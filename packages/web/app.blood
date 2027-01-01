@@ -2,7 +2,7 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, ApiAudit, ApiBuilds, ApiDeployments }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
@@ -29,6 +29,9 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .post("/tokens/{id}/remove", .RemoveToken)
     .get("/audit", .Audit)
     .get("/audit/file", .AuditFile)
+    .get("/api/audit", .ApiAudit)
+    .get("/api/pipelines/{slug}/builds", .ApiBuilds)
+    .get("/api/pipelines/{slug}/environments/{env}/deployments", .ApiDeployments)
     .get("/settings", .Settings)
     .post("/password", .Password)
     .post("/theme", .Theme)
@@ -175,10 +178,14 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
         }
         .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; return to("/runners") }
         .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
-        .Audit | .AuditFile => {
-            let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "", before: std.num.parse_i64(req.query("before") ?? "") ?? 0 }
-            if route == .AuditFile { return bl.Resp.bytes(200, std.bytes.of_str(csv(notes(Chosen { before: 0, ..c }, 1_000_000)?)), "text/csv; charset=utf-8").with_header("content-disposition", "attachment; filename=\"audit.csv\"") }
-            return bl.Resp.html(200, audit_page(Shell { title: "Audit trail", here: "Audit", live: "", ..shell }, c)?)
+        .Audit | .AuditFile | .ApiAudit => {
+            let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "" }
+            if route == .AuditFile { return bl.Resp.bytes(200, std.bytes.of_str(csv_of(c)?), "text/csv; charset=utf-8").with_header("content-disposition", "attachment; filename=\"audit.csv\"") }
+            if route == .ApiAudit {
+                let p = notes(c, req.query("cursor") ?? "", limit(req)?)?
+                return bl.Resp.json(200, AuditPart { items: p.rows.clone(), newer: p.newer.clone(), older: p.older.clone() })
+            }
+            return bl.Resp.html(200, audit_page(Shell { title: "Audit trail", here: "Audit", live: "", ..shell }, c, req.query("cursor") ?? "")?)
         }
         .Theme => {
             let t = given(form, "theme")
@@ -209,11 +216,22 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
     }
     let .Some(p) = pipe else { fail bl.Fail.NotFound }
     let p = Pipeline { hook: hook_secret(o.key, p)?, ..p }
-    if route == .Pipe { return bl.Resp.html(200, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "")?) }
+    if route == .Pipe { return bl.Resp.html(200, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "", req.query("cursor") ?? "")?) }
     if route == .Start {
         let branch = given(form, "branch")
-        if !yard.core.is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.")?) }
+        if !yard.core.is_branch(branch) { return bl.Resp.html(422, pipeline_page(Shell { title: p.name.clone(), ..shell }, csrf, p, o.url, "This is not the name of a branch.", "")?) }
         return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
+    }
+    if route == .ApiBuilds {
+        let l = builds(p.id, req.query("cursor") ?? "", limit(req)?)?
+        return bl.Resp.json(200, BuildPart { items: [BuildItem { number: b.number, state: b.state.clone(), source: b.source.clone(), branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), started_by: b.created_by.clone(), created_ms: b.created_ms, started_ms: b.started_ms, finished_ms: b.finished_ms } for b in l.rows], newer: l.newer.clone(), older: l.older.clone() })
+    }
+    if route == .ApiDeployments {
+        let .Some(x) = environment(p.id, req.param("env") ?? "")? else { fail bl.Fail.NotFound }
+        let l = deployments(x.id, req.query("cursor") ?? "", limit(req)?)?
+        let items: Vec<DeploymentItem> = []
+        for j in l.rows { let b = build_of(j.build_id)?; items.push(DeploymentItem { build: b.number, step: j.step.clone(), state: j.state.clone(), commit: b.commit_sha.clone(), branch: b.branch.clone(), approved_by: j.decided_by.clone(), runner: j.runner.clone(), started_ms: j.started_ms, finished_ms: j.finished_ms }) }
+        return bl.Resp.json(200, DeploymentPart { items, newer: l.newer.clone(), older: l.older.clone() })
     }
     if route == .Env || route == .SaveEnv || route == .SetVariable || route == .DropVariable || route == .DropEnv { return for_environment(o, route, req, form, p, me, csrf, shell)? }
     let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
@@ -237,6 +255,26 @@ priv fn handle(o: Options, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fa
     }
 }
 
+// Lists for programs. `newer` and `older` are cursors for the next request, and empty at the ends.
+
+@derive(std.Json)
+priv struct AuditPart { items: Vec<Note>, newer: str, older: str }
+@derive(std.Json)
+priv struct BuildItem { number: i64, state: str, source: str, branch: str, commit: str, message: str, author: str, started_by: str, created_ms: i64, started_ms: i64, finished_ms: i64 }
+@derive(std.Json)
+priv struct BuildPart { items: Vec<BuildItem>, newer: str, older: str }
+@derive(std.Json)
+priv struct DeploymentItem { build: i64, step: str, state: str, commit: str, branch: str, approved_by: str, runner: str, started_ms: i64, finished_ms: i64 }
+@derive(std.Json)
+priv struct DeploymentPart { items: Vec<DeploymentItem>, newer: str, older: str }
+
+/// How many rows a program wants: 1 to 100, and 50 if it does not say.
+priv fn limit(req: bl.Req) -> i64 fails { bl.Fail } {
+    let n = std.num.parse_i64(req.query("limit") ?? "50") ?? fail bl.invalid("limit", "must be 1 to 100")
+    if n < 1 || n > 100 { fail bl.invalid("limit", "must be 1 to 100") }
+    n
+}
+
 priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p: Pipeline, me: User, csrf: str, shell: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let name = req.param("env") ?? ""
     let found = environment(p.id, name)?
@@ -251,7 +289,7 @@ priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p:
             let y = Environment { name: if adds { given(form, "name") } else { x.name.clone() }, url: given(form, "url"), branches: std.text.join(rules, " "), approval: if form.field("approval").is_some() { 1 } else { 0 }, queue: given(form, "queue"), isolation: given(form, "isolation"), ..x }
             let wrong = wrong_environment(y)?
             if wrong == "" && adds && environment(p.id, y.name)?.is_some() { wrong = "There is an environment with this name." }
-            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, y, o.key, wrong, "")?) }
+            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, y, o.key, wrong, "", "")?) }
             save_environment(y, me.name)?
             return to("/p/${p.slug}/environments/${y.name}")
         }
@@ -266,7 +304,7 @@ priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p:
             let wrong = wrong_variable(called, value, secret)
             if wrong == "" && variables(x.id)?.len() >= 200 { wrong = "An environment can have 200 variables." }
             // The value is not sent back: it may be a secret.
-            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, x, o.key, "", wrong)?) }
+            if wrong != "" { return bl.Resp.html(422, environment_page(s, csrf, p, x, o.key, "", wrong, "")?) }
             set_variable(o.key, x, called, value, secret, me.name)?
             to(here)
         }
@@ -276,7 +314,7 @@ priv fn for_environment(o: Options, route: Route, req: bl.Req, form: bl.Form, p:
             .Err(.Conflict) => bl.Resp.html(409, problem_page(s, "Not deleted", "A build still needs this environment. Cancel it or let it end first."))
             .Err(f) => fail f.clone()
         }
-        _ => bl.Resp.html(200, environment_page(s, csrf, p, x, o.key, "", "")?)
+        _ => bl.Resp.html(200, environment_page(s, csrf, p, x, o.key, "", "", req.query("cursor") ?? "")?)
     }
 }
 

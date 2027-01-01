@@ -20,7 +20,11 @@ pub const PLAN: i64 = -1
 pub fn pipelines() -> Vec<Pipeline> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Pipeline>("SELECT $P FROM pipelines ORDER BY name", [])? }
 pub fn pipeline(slug: str) -> Option<Pipeline> needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Pipeline>("SELECT $P FROM pipelines WHERE slug = ?", [sql.text(slug)])? }
 pub fn pipeline_of(id: i64) -> Pipeline needs { sql.Db, bl.Log } fails { bl.Fail } { one_of<Pipeline>("SELECT $P FROM pipelines WHERE id = ?", [sql.int(id)])? }
-pub fn builds(pipeline_id: i64, limit: i64) -> Vec<Build> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Build>("SELECT $B FROM builds WHERE pipeline_id = ? ORDER BY number DESC LIMIT ?", [sql.int(pipeline_id), sql.int(limit)])? }
+pub fn builds(pipeline_id: i64, cursor: str, many: i64) -> Part<Build> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let l = Listing { columns: B.clone(), table: "builds", keys: ["number"] }
+    l.only("pipeline_id = ?", [sql.int(pipeline_id)])
+    part_of<Build>(l, cursor, many, { b => [b.number] })?
+}
 pub fn build_of(id: i64) -> Build needs { sql.Db, bl.Log } fails { bl.Fail } { one_of<Build>("SELECT $B FROM builds WHERE id = ?", [sql.int(id)])? }
 pub fn build(pipeline_id: i64, number: i64) -> Option<Build> needs { sql.Db, bl.Log } fails { bl.Fail } { row_of<Build>("SELECT $B FROM builds WHERE pipeline_id = ? AND number = ?", [sql.int(pipeline_id), sql.int(number)])? }
 pub fn jobs(build_id: i64) -> Vec<Job> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Job>("SELECT $J FROM jobs WHERE build_id = ? ORDER BY place", [sql.int(build_id)])? }

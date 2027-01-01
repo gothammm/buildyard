@@ -92,7 +92,7 @@ pub fn home_page(s: Shell) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails 
     let now = now_ms()
     let list = ""
     for p in pipelines()? {
-        let last = builds(p.id, 1)?
+        let last = builds(p.id, "", 1)?.rows
         list.push("<a class=\"row\" href=\"/p/${p.slug}\">")
         if last.is_empty() { list.push("<span class=\"status waiting\">${icon("waiting")}No builds</span><span class=\"what\"><b>${e(p.name)}</b><small>${e(p.repo)}</small></span>") } else {
             let b = last[0].clone()
@@ -110,16 +110,17 @@ pub fn new_page(s: Shell, csrf: str, f: NewForm, local: bool) -> str {
     page(s, "${heading("Add pipeline", "", "")}<form class=\"box form\" method=\"post\" action=\"/new\">${token(csrf)}${field("Name", "name", f.name, "required maxlength=\"60\" autofocus")}${field("Repository", "repo", f.repo, "required maxlength=\"500\" spellcheck=\"false\" autocapitalize=\"none\"", if local { "An address that starts with https:// or git@, or the full path of a folder on this computer" } else { "An address that starts with https:// or git@. The runner needs access to it" })}${field("Default branch", "branch", f.branch, "required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"")}${field("Queue", "queue", f.queue, "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"", "Runners with a token for this queue take its jobs")}${problem(f.why)}<div class=\"actions\">${button("Add pipeline", "Adding", "primary")}<a class=\"button quiet\" href=\"/\">Cancel</a></div></form>")
 }
 
-pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+pub fn pipeline_page(s: Shell, csrf: str, p: Pipeline, url: str, why: str, cursor: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
     let list = ""
-    for b in builds(p.id, 50)? { list.push(build_row(p, b, now)) }
+    let found = builds(p.id, cursor, 25)?
+    for b in found.rows { list.push(build_row(p, b, now)) }
     if list == "" { list = "<div class=\"empty\"><b>No builds yet</b><p>Start one here, or push to the repository after you added the webhook.</p></div>" }
     let places = ""
     for x in environments(p.id)? { places.push("<a class=\"row\" href=\"/p/${p.slug}/environments/${x.name}\"><span class=\"what\"><b>${e(x.name)}</b><small>Branches ${e(x.branches)} · ${if x.approval == 1 { "needs approval" } else { "no approval" }}</small></span>${now_there(p, x, now)?}</a>") }
     if places == "" { places = "<div class=\"empty\"><p>An environment is a place to deploy to, with secrets and the approval of a person.</p></div>" }
     let start = "<form class=\"start\" method=\"post\" action=\"/p/${p.slug}/start\">${token(csrf)}<label><span>Branch</span><input name=\"branch\" value=\"${e(p.default_branch)}\" required maxlength=\"200\" spellcheck=\"false\" autocapitalize=\"none\"></label>${button("Start build", "Starting", "primary")}</form>"
-    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}<div class=\"box form\">$start${problem(why)}</div><div class=\"box list\" data-part=\"list\">$list</div><section class=\"box\"><h2><b>Environments</b><a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a></h2><div class=\"list\">$places</div></section><details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>")
+    page(s, "${heading(e(p.name), "", "<code>${e(p.repo)}</code><span>Queue ${e(p.queue)}</span>")}<div class=\"box form\">$start${problem(why)}</div><div class=\"box\" data-part=\"list\"><div class=\"list\">$list</div>${pager("/p/${p.slug}?", found.newer, found.older, if found.rows.is_empty() { "" } else { "Builds ${found.rows[0].number} to ${found.rows[found.rows.len() - 1].number}" })}</div><section class=\"box\"><h2><b>Environments</b><a class=\"button quiet\" href=\"/p/${p.slug}/environments/new\">Add environment</a></h2><div class=\"list\">$places</div></section><details class=\"box\"><summary>Webhook</summary><div class=\"form\"><p>Builds every push. Add it at GitHub, Gitea or Forgejo with the content type application/json and the event push.</p><label><span>Address</span><input readonly value=\"${e(url)}/hooks/${p.slug}\"></label><label><span>Secret</span><input readonly value=\"${e(p.hook)}\"></label></div></details>")
 }
 
 // ── One build ──
@@ -297,10 +298,10 @@ pub fn problem_page(s: Shell, title: str, text: str) -> str { page(s, "${heading
 
 /// What is in an environment now: the last step that passed there.
 priv fn now_there(p: Pipeline, x: Environment, now: i64) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
-    for j in deployments(x.id, 50)? { if j.state == "passed" {
+    if deployed(x.id)? is .Some(j) {
         let b = build_of(j.build_id)?
         return "<span class=\"when\"><span>#${b.number} <code>${e(b.commit_sha[0..7].clone())}</code></span><small>${ago(j.finished_ms, now)}</small></span>"
-    } }
+    }
     "<span class=\"when\"><small>Nothing deployed</small></span>"
 }
 
@@ -320,7 +321,7 @@ priv fn approval(csrf: str, p: Pipeline, b: Build, j: Job, steps: Vec<yard.core.
         place = "${e(x.name)}${if x.url == "" { "" } else { " · <a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}"
         for v in variables(x.id)? { if shown_value(key, v)? is .Some(text) { values.push("<code>${e(v.name)}=${e(text)}</code>") } }
         there = "Nothing yet"
-        for d in deployments(x.id, 50)? { if d.state == "passed" { let was = build_of(d.build_id)?; there = "<a href=\"/p/${p.slug}/${was.number}\">#${was.number}</a> <code>${e(was.commit_sha[0..12].clone())}</code> ${e(title_of(was))}"; break } }
+        if deployed(x.id)? is .Some(d) { let was = build_of(d.build_id)?; there = "<a href=\"/p/${p.slug}/${was.number}\">#${was.number}</a> <code>${e(was.commit_sha[0..12].clone())}</code> ${e(title_of(was))}" }
     }
     let commands = ""
     for c in step.run { commands.push("${e(c.trim())}\n") }
@@ -334,7 +335,7 @@ priv fn choice(label: str, busy: str, tone: str, value: str) -> str { button(lab
 
 priv fn check(label: str, name: str, on: bool, hint: str) -> str { "<label class=\"check\"><input type=\"checkbox\" name=\"$name\"${if on { " checked" } else { "" }}><span>$label</span><small>$hint</small></label>" }
 
-pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: str, why: str, wrong: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: str, why: str, wrong: str, cursor: str) -> str needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
     let adds = x.id == 0
     let base = "/p/${p.slug}/environments/${if adds { "new" } else { x.name }}"
@@ -349,17 +350,16 @@ pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: s
         list.push("<div class=\"row\"><span class=\"what\"><code>${e(v.name)}</code><small>$value</small></span><span class=\"when\"><small>${e(v.updated_by)}, ${ago(v.updated_ms, now)}</small></span><form method=\"post\" action=\"$base/drop\">${token(csrf)}<input type=\"hidden\" name=\"name\" value=\"${e(v.name)}\">${button("Delete", "Deleting", "danger")}</form></div>")
     }
     let runs = ""
-    for j in deployments(x.id, 20)? {
+    let found = deployments(x.id, cursor, 20)?
+    for j in found.rows {
         let b = build_of(j.build_id)?
         runs.push("<a class=\"row\" href=\"/p/${p.slug}/${b.number}?step=${e(j.step)}\">${status(j.state)}<span class=\"what\"><b>${e(title_of(b))}</b><small>#${b.number} · ${e(j.label)} · <code>${e(b.commit_sha[0..7].clone())}</code>${if j.decided_by == "" { "" } else { " · approved by ${e(j.decided_by)}" }}</small></span><span class=\"when\">${timer(j.started_ms, j.finished_ms, now)}<small>${ago(j.started_ms, now)}</small></span></a>")
     }
     if runs == "" { runs = "<div class=\"empty\"><p>Nothing was deployed yet</p></div>" }
-    page(s, "${heading(e(x.name), "", "<a href=\"/p/${p.slug}\">${e(p.name)}</a>${if x.url == "" { "" } else { "<a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}")}<section class=\"box\"><h2><b>Deployments</b></h2><div class=\"list\">$runs</div></section><section class=\"box\"><h2><b>Variables and secrets</b></h2><div class=\"list\">$list</div><form class=\"form\" method=\"post\" action=\"$base/set\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"100\" $plain", "An existing name gets the new value")}<label><span>Value</span><textarea name=\"value\" required rows=\"3\" $plain></textarea></label>${check("Secret", "secret", true, "Encrypted, hidden in logs, never shown again, and only for steps that name it")}${problem(wrong)}<div class=\"actions\">${button("Set", "Setting", "primary")}</div></form></section><section class=\"box\"><h2><b>Rules</b></h2>$form</section><details class=\"box\"><summary>Delete this environment</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its variables and secrets are deleted too. This cannot be undone.</p><div class=\"actions\">${button("Delete ${e(x.name)}", "Deleting", "danger")}</div></form></details>")
+    page(s, "${heading(e(x.name), "", "<a href=\"/p/${p.slug}\">${e(p.name)}</a>${if x.url == "" { "" } else { "<a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}")}<section class=\"box\"><h2><b>Deployments</b></h2><div class=\"list\">$runs</div>${pager("$base?", found.newer, found.older, "")}</section><section class=\"box\"><h2><b>Variables and secrets</b></h2><div class=\"list\">$list</div><form class=\"form\" method=\"post\" action=\"$base/set\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"100\" $plain", "An existing name gets the new value")}<label><span>Value</span><textarea name=\"value\" required rows=\"3\" $plain></textarea></label>${check("Secret", "secret", true, "Encrypted, hidden in logs, never shown again, and only for steps that name it")}${problem(wrong)}<div class=\"actions\">${button("Set", "Setting", "primary")}</div></form></section><section class=\"box\"><h2><b>Rules</b></h2>$form</section><details class=\"box\"><summary>Delete this environment</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its variables and secrets are deleted too. This cannot be undone.</p><div class=\"actions\">${button("Delete ${e(x.name)}", "Deleting", "danger")}</div></form></details>")
 }
 
 // ── Audit trail ──
-
-priv const MANY_NOTES: i64 = 100
 
 priv fn choose(label: str, name: str, now: str, all: Vec<(str, str)>) -> str {
     let out = "<option value=\"\">All</option>"
@@ -374,15 +374,30 @@ priv fn in_address(s: str) -> str {
     out
 }
 
-pub fn audit_page(s: Shell, c: Chosen) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+pub fn audit_page(s: Shell, c: Chosen, cursor: str) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
     let list = ""
-    let found = notes(c, MANY_NOTES)?
-    for n in found { list.push("<div class=\"row\"><span class=\"what\"><span class=\"whole\">${e(n.what)}</span><small class=\"whole\"><b>${e(n.who)}</b>${if n.via == "page" || n.via == "runner" || n.via == n.who { "" } else { ", ${e(n.via)}" }}${if n.pipeline == "" { "" } else { " · ${e(n.pipeline)}" }} · <code>${e(n.action)}</code></small></span><time class=\"when\">${n.at}</time></div>") }
+    let found = notes(c, cursor, 50)?
+    for n in found.rows { list.push("<div class=\"row\"><span class=\"what\"><span class=\"whole\">${e(n.what)}</span><small class=\"whole\"><b>${e(n.who)}</b>${if n.via == "page" || n.via == "runner" || n.via == n.who { "" } else { ", ${e(n.via)}" }}${if n.pipeline == "" { "" } else { " · ${e(n.pipeline)}" }} · <code>${e(n.action)}</code></small></span><time class=\"when\">${n.at}</time></div>") }
     if list == "" { list = "<div class=\"empty\"><p>Nothing like this has happened yet</p></div>" }
     let same = "who=${in_address(c.who)}&amp;group=${in_address(c.group)}&amp;pipeline=${in_address(c.pipeline)}"
-    let more = if found.len().to_i64() == MANY_NOTES { "<div class=\"actions\"><a class=\"button quiet\" href=\"/audit?$same&amp;before=${found[found.len() - 1].id}\">Older</a></div>" } else { "" }
+    let range = if found.rows.is_empty() { "" } else { "${found.rows[0].at[0..16]} back to ${found.rows[found.rows.len() - 1].at[0..16]}" }
     let groups = [(g.0.clone(), g.1.clone()) for g in GROUPS]
     let who = [(w.clone(), w.clone()) for w in people()?]
     let pipes = [(p.slug.clone(), p.name.clone()) for p in pipelines()?]
-    page(s, "${heading("Audit trail", "<a class=\"button quiet\" href=\"/audit/file?$same\" download>Download CSV</a>", "<span>Times are UTC. Entries cannot be changed.</span>")}<form class=\"box start filter\" method=\"get\" action=\"/audit\">${choose("What", "group", c.group, groups)}${choose("Who", "who", c.who, who)}${choose("Pipeline", "pipeline", c.pipeline, pipes)}${button("Filter", "Filtering", "primary")}</form><section class=\"box\"><div class=\"list entries\">$list</div></section>$more")
+    page(s, "${heading("Audit trail", "<a class=\"button quiet\" href=\"/audit/file?$same\" download>Download CSV</a>", "<span>Times are UTC. Entries cannot be changed.</span>")}<form class=\"box start filter\" method=\"get\" action=\"/audit\">${choose("What", "group", c.group, groups)}${choose("Who", "who", c.who, who)}${choose("Pipeline", "pipeline", c.pipeline, pipes)}${button("Filter", "Filtering", "primary")}</form><section class=\"box\"><div class=\"list entries\">$list</div>${pager("/audit?$same&amp;", found.newer, found.older, range)}</section>")
+}
+
+/// The way through a list that comes in parts. Nothing if all of it is here. `base` ends with ? or &amp;.
+priv fn pager(base: str, newer: str, older: str, range: str) -> str {
+    if newer == "" && older == "" { return "" }
+    let first = if newer == "" { "" } else { "<a href=\"${base[0..base.len() - if base.ends_with("?") { 1 } else { 5 }]}\">Back to the newest</a>" }
+    "<nav class=\"pager\" aria-label=\"Parts of the list\"><span>$range</span>$first<div class=\"actions\">${turn(base, newer, "Newer", "prev")}${turn(base, older, "Older", "next")}</div></nav>"
+}
+
+/// At an end of the list the button stays in its place, so that the other one does not move.
+priv fn turn(base: str, cursor: str, label: str, way: str) -> str {
+    let rows: [str; 8] = if way == "prev" { ["....##..", "...##...", "..##....", ".##.....", ".##.....", "..##....", "...##...", "....##.."] } else { ["..##....", "...##...", "....##..", ".....##.", ".....##.", "....##..", "...##...", "..##...."] }
+    let arrow = "<svg class=\"icon\" viewBox=\"0 0 8 8\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"${rows_path(rows)}\"/></svg>"
+    let text = if way == "prev" { "$arrow$label" } else { "$label$arrow" }
+    if cursor == "" { "<span class=\"button quiet off\" aria-disabled=\"true\"><span>$text</span></span>" } else { "<a class=\"button quiet\" rel=\"$way\" href=\"${base}cursor=$cursor\"><span>$text</span></a>" }
 }

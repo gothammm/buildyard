@@ -1,0 +1,63 @@
+/// Lists in parts, for pages and programs. A part starts where the last one ended, at the keys of a row and not at a count of rows. So every
+/// part is equally fast, and nothing is missed or shown twice when new rows arrive in between.
+namespace yard.web
+
+/// What to list, the newest first. `keys` are whole numbers, sorted together, and no two rows have the same ones. All of it is SQL of this
+/// program: what comes from outside goes only through `only`, as a value.
+pub struct Listing { columns: str, table: str, keys: Vec<str>, rules: Vec<str> = [], values: Vec<sql.Val> = [] }
+
+/// Keeps only the rows that pass the rule, which has a ? for each value.
+pub fn Listing.only(mut l: Listing, rule: str, values: [sql.Val]) { l.rules.push(rule.clone()); for v in values { l.values.push(v.clone()) } }
+
+/// A part of a list. `newer` and `older` are the cursors of the parts beside it, or empty at the ends.
+pub struct Part<T> { pub rows: Vec<T>, pub newer: str, pub older: str }
+
+/// The part at the cursor, or the first one without. 400 if the cursor is not from here.
+pub fn part_of<T: sql.Row>(l: Listing, cursor: str, many: i64, key_of: T -> Vec<i64>) -> Part<T> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let at = position(cursor, l.keys.len())?
+    let back = cursor.starts_with("n")
+    let rows = fetch<T>(l, at, back, many + 1)?
+    let more = rows.len().to_i64() > many
+    // Too few rows before this part, or none after it: the first part has them, and is full.
+    if (back && !more) || (!at.is_empty() && rows.is_empty()) {
+        at = []
+        back = false
+        rows = fetch<T>(l, at, false, many + 1)?
+        more = rows.len().to_i64() > many
+    }
+    if more { rows.truncate(many.to_u64()) }
+    if back { rows = reversed(move rows) }
+    if rows.is_empty() { return Part { rows, newer: "", older: "" } }
+    let newer = if at.is_empty() { "" } else { cursor_of("n", key_of(rows[0])) }
+    let older = if back || more { cursor_of("o", key_of(rows[rows.len() - 1])) } else { "" }
+    Part { rows, newer, older }
+}
+
+priv fn fetch<T: sql.Row>(l: Listing, at: Vec<i64>, back: bool, many: i64) -> Vec<T> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let rules = l.rules.clone()
+    let values = l.values.clone()
+    if !at.is_empty() {
+        rules.push("(${std.text.join(l.keys, ", ")}) ${if back { ">" } else { "<" }} (${std.text.join(["?" for _ in at], ", ")})")
+        for k in at { values.push(sql.int(k)) }
+    }
+    values.push(sql.int(many))
+    let order = std.text.join(["$k ${if back { "ASC" } else { "DESC" }}" for k in l.keys], ", ")
+    rows_of<T>("SELECT ${l.columns} FROM ${l.table}${if rules.is_empty() { "" } else { " WHERE ${std.text.join(rules, " AND ")}" }} ORDER BY $order LIMIT ?", values)?
+}
+
+priv fn reversed<T>(move rows: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    loop { out.push(rows.pop() ?? break) }
+    out
+}
+
+/// Such as `o1767254400000-42`: what is older than the row with these keys.
+priv fn cursor_of(way: str, keys: Vec<i64>) -> str { "$way${std.text.join(["$k" for k in keys], "-")}" }
+
+priv fn position(cursor: str, keys: u64) -> Vec<i64> fails { bl.Fail } {
+    if cursor == "" { return [] }
+    let out: Vec<i64> = []
+    if cursor.len() < 100 && (cursor.starts_with("o") || cursor.starts_with("n")) { for p in cursor[1..].clone().split("-") { out.push(std.num.parse_i64(p) ?? fail bl.invalid("cursor", "is not valid")) } }
+    if out.len() != keys { fail bl.invalid("cursor", "is not valid") }
+    out
+}

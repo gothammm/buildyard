@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }, bl.db.Migration { version: 4, name: "long lists", up: .Both(FOURTH) }] }
 }
 
 priv const FIRST: str = r#"
@@ -52,4 +52,16 @@ UPDATE audit SET action = CASE
   WHEN what LIKE 'Deleted %' THEN 'environment.variable_deleted' ELSE action END;
 CREATE TRIGGER audit_no_change BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit WHEN OLD.action <> 'access.login_refused' BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
+"#
+
+// The order of the lists that come in parts.
+priv const FOURTH: str = r#"
+ALTER TABLE audit ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+DROP TRIGGER audit_no_change;
+UPDATE audit SET kind = substr(action, 1, instr(action, '.') - 1);
+CREATE TRIGGER audit_no_change BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
+CREATE INDEX audit_kind ON audit (kind, id);
+CREATE INDEX audit_who ON audit (who, id);
+CREATE INDEX audit_pipeline ON audit (pipeline, id);
+CREATE INDEX jobs_deployed ON jobs (environment_id, started_ms, id);
 "#

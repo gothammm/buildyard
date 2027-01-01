@@ -400,6 +400,20 @@ CREATE TABLE deliveries (                        -- incoming webhooks, replay gu
 - **Trust:** whoever can push a branch can run any command in a sandbox. So a pipeline has no secrets of its own: they belong to an environment, which only its allowed branches reach. Protect those branches on the Git host, because an agent with push access to `main` changes what an approval is asked for.
 - **Untrusted text:** logs, error lines, step and branch names, commit messages and problem notes. MCP returns them as plain text and marked as such, and no tool can approve, show secrets or make tokens. The page and the CLI render colours only and drop all other escape codes; `--raw` turns this off in the CLI.
 
+## Lists
+
+Long lists (builds, deployments, the audit trail) come in parts, through one function: `part_of` in `packages/web/paging.blood`. It is keyset pagination: a part starts after the keys of a row, and not after a count of rows. So the last part is as fast as the first, and new rows move nothing. A list names its table, its filters and its sort keys, which must be unique together and have an index.
+
+Programs get the same lists as JSON, for now only with the session of a browser; tokens follow with the MCP tools.
+
+| Address | Filters |
+|---|---|
+| `GET /api/pipelines/{pipeline}/builds` | |
+| `GET /api/pipelines/{pipeline}/environments/{environment}/deployments` | |
+| `GET /api/audit` | `who`, `group`, `pipeline` |
+
+Each takes `limit`, 1 to 100 and 50 without, and `cursor`. The answer is `{ "items": [...], "newer": "n120", "older": "o71" }`. Send `older` or `newer` as `cursor` for the part beside it; empty means that this is the end. Do not build cursors yourself, their form can change.
+
 ## MCP tools
 
 Bearer token only, same functions as the API.

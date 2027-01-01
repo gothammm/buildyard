@@ -2,7 +2,7 @@
 /// The database refuses to change or delete entries. Values of variables and secrets, passwords and tokens are never in it.
 namespace yard.web
 
-@derive(sql.Row)
+@derive(sql.Row, std.Json)
 pub struct Note { pub id: i64, pub at: str, pub who: str, pub via: str, pub action: str, pub pipeline: str, pub what: str }
 
 /// `via` is page, webhook, command, runner or server. The part of `action` before the dot is one of `GROUPS`.
@@ -12,7 +12,7 @@ pub const GROUPS: [(str, str); 6] = [("build", "Builds"), ("deploy", "Deployment
 
 /// Writes an entry. Call it in the transaction of the change.
 priv fn write(a: Act, now: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO audit (at_ms, who, via, action, pipeline, what) VALUES (?, ?, ?, ?, ?, ?)", [sql.int(now), sql.text(a.who), sql.text(a.via), sql.text(a.action), sql.text(a.pipeline), sql.text(short(a.what, 1_000))])?
+    let _ = sql.exec("INSERT INTO audit (at_ms, who, via, kind, action, pipeline, what) VALUES (?, ?, ?, ?, ?, ?, ?)", [sql.int(now), sql.text(a.who), sql.text(a.via), sql.text(a.action.split(".")[0].clone()), sql.text(a.action), sql.text(a.pipeline), sql.text(short(a.what, 1_000))])?
 }
 
 /// Writes an entry for something that changes no other table.
@@ -30,24 +30,37 @@ priv fn acted(s: str, params: [sql.Val], a: Act) -> i64 needs { sql.Db, bl.Log, 
     } } catch { x => fail broken(x) }
 }
 
-/// What to show. Empty is everything, and `before` is the id of the last entry of the page before.
-pub struct Chosen { pub who: str = "", pub group: str = "", pub pipeline: str = "", pub before: i64 = 0 }
+/// What to show. Empty is everything.
+pub struct Chosen { pub who: str = "", pub group: str = "", pub pipeline: str = "" }
 
-pub fn notes(c: Chosen, many: i64) -> Vec<Note> needs { sql.Db, bl.Log } fails { bl.Fail } {
-    let group = ""
-    for g in GROUPS { if g.0 == c.group { group = "${g.0}.%" } }
-    rows_of<Note>("SELECT id, strftime('%Y-%m-%d %H:%M:%S', at_ms / 1000, 'unixepoch') AS at, who, via, action, pipeline, what FROM audit WHERE (? = '' OR who = ?) AND (? = '' OR action LIKE ?) AND (? = '' OR pipeline = ?) AND (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?", [sql.text(c.who), sql.text(c.who), sql.text(group), sql.text(group), sql.text(c.pipeline), sql.text(c.pipeline), sql.int(c.before), sql.int(c.before), sql.int(many)])?
+pub fn notes(c: Chosen, cursor: str, many: i64) -> Part<Note> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let l = Listing { columns: "id, strftime('%Y-%m-%d %H:%M:%S', at_ms / 1000, 'unixepoch') AS at, who, via, action, pipeline, what", table: "audit", keys: ["id"] }
+    if c.who != "" { l.only("who = ?", [sql.text(c.who)]) }
+    if c.pipeline != "" { l.only("pipeline = ?", [sql.text(c.pipeline)]) }
+    for g in GROUPS { if g.0 == c.group { l.only("kind = ?", [sql.text(g.0)]) } }
+    part_of<Note>(l, cursor, many, { n => [n.id] })?
 }
 
 @derive(sql.Row)
 priv struct Word { word: str }
 
-priv fn words(s: str) -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } { [w.word.clone() for w in rows_of<Word>(s, [])?] }
-pub fn people() -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } { words("SELECT DISTINCT who AS word FROM audit ORDER BY who LIMIT 500")? }
+/// Everybody in the audit trail. It goes from name to name in the index, because there are many entries and few people.
+pub fn people() -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let out: Vec<str> = []
+    let last = ""
+    while out.len() < 200 {
+        let .Some(next) = row_of<Word>("SELECT who AS word FROM audit WHERE who > ? ORDER BY who LIMIT 1", [sql.text(last)])? else { break }
+        last = next.word.clone()
+        out.push(last.clone())
+    }
+    out
+}
 
 /// A table for other programs. Spreadsheets would run a text that starts like a formula, so those get a ' before.
+priv const CSV_HEAD: str = "id,time_utc,who,via,action,pipeline,what\r\n"
+
 pub fn csv(list: Vec<Note>) -> str {
-    let out = "id,time_utc,who,via,action,pipeline,what\r\n"
+    let out = ""
     for n in list { out.push("${n.id},${n.at},${cell(n.who)},${cell(n.via)},${cell(n.action)},${cell(n.pipeline)},${cell(n.what)}\r\n") }
     out
 }
@@ -56,4 +69,16 @@ priv fn cell(s: str) -> str {
     let risky = false
     for c in ["=", "+", "-", "@", "\t", "\r"] { if s.starts_with(c) { risky = true } }
     "\"${if risky { "'" } else { "" }}${s.replace("\"", "\"\"")}\""
+}
+
+/// All that fits the choice, as one file.
+pub fn csv_of(c: Chosen) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let out = CSV_HEAD.clone()
+    let next = ""
+    loop {
+        let p = notes(c, next, 1_000)?
+        out.push(csv(p.rows))
+        if p.older == "" { return out }
+        next = p.older.clone()
+    }
 }
