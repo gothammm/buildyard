@@ -24,3 +24,14 @@ test "a signal ends the work on a job" {
         }
     }
 }
+
+test "runners share the locks of caches, unless they may not write next to their home" {
+    provide { std.sys.Host } {
+        let top = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/buildyard-locks-${std.sys.Clock.wall().ns}"
+        defer { let _ = yard.run.output_of("chmod", ["-R", "700", top.clone()], "") ?? ""; std.sys.Fs.remove_tree(top) ?? () }
+        for h in ["a/1", "a/2", "b/1"] { std.sys.Fs.make_dir_all("$top/$h")? }
+        assert lock_folder("$top/a/1") == ("$top/a/locks", true) && lock_folder("$top/a/2") == ("$top/a/locks", true)
+        let _ = yard.run.output_of("chmod", ["500", "$top/b"], "")?
+        assert lock_folder("$top/b/1") == ("$top/b/1/locks", false) && std.sys.Fs.exists("$top/b/1/locks")?
+    }
+}

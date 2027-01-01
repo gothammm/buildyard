@@ -88,7 +88,7 @@ buildyard user add ada                 # the first person is an admin; prints a 
 BUILDYARD_TOKEN=yard_... buildyard runner --server https://ci.example.com --block-lan
 ```
 
-Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190.
+Tokens are made on the page Runners. Put a proxy with TLS in front of `serve`: it listens on 127.0.0.1:8190. [Run Buildyard on a server](docs/SERVER.md) has the whole setup with systemd, TLS, backups and updates.
 
 `--block-lan` keeps steps away from your local network, the metadata address of a cloud machine and the machine itself. It adds rules to the firewall of the machine for this, so you have to ask for it.
 
