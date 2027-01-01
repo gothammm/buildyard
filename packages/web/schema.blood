@@ -2,7 +2,7 @@
 namespace yard.web
 
 pub fn migrations() -> bl.db.Migrations {
-    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }] }
+    bl.db.Migrations { owner: "buildyard", list: [bl.db.Migration { version: 1, name: "accounts, pipelines, builds and runners", up: .Both(FIRST) }, bl.db.Migration { version: 2, name: "environments and approvals", up: .Both(SECOND) }, bl.db.Migration { version: 3, name: "audit trail", up: .Both(THIRD) }] }
 }
 
 priv const FIRST: str = r#"
@@ -36,4 +36,20 @@ ALTER TABLE jobs ADD COLUMN decided_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT '';
 CREATE INDEX jobs_environment ON jobs (environment_id, state);
 CREATE UNIQUE INDEX jobs_place ON jobs (build_id, place);
+"#
+
+// Nothing changes an entry. Only refused logins can go, because strangers cause them.
+priv const THIRD: str = r#"
+ALTER TABLE audit ADD COLUMN via TEXT NOT NULL DEFAULT 'page';
+ALTER TABLE audit ADD COLUMN action TEXT NOT NULL DEFAULT 'environment.changed';
+ALTER TABLE audit ADD COLUMN pipeline TEXT NOT NULL DEFAULT '';
+UPDATE audit SET action = CASE
+  WHEN what LIKE 'Approved %' THEN 'approval.approved' WHEN what LIKE 'Rejected %' THEN 'approval.rejected'
+  WHEN what LIKE 'Added the environment %' THEN 'environment.added' WHEN what LIKE 'Deleted the environment %' THEN 'environment.deleted'
+  WHEN what LIKE 'Set the secret %' THEN 'environment.secret_set' WHEN what LIKE 'Set the variable %' THEN 'environment.variable_set'
+  WHEN what LIKE 'Added the pipeline %' THEN 'pipeline.added' WHEN what LIKE 'Made the runner token %' THEN 'access.token_added'
+  WHEN what LIKE 'Deleted the runner token %' THEN 'access.token_deleted' WHEN what LIKE 'Changed their password%' THEN 'access.password_changed'
+  WHEN what LIKE 'Deleted %' THEN 'environment.variable_deleted' ELSE action END;
+CREATE TRIGGER audit_no_change BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit WHEN OLD.action <> 'access.login_refused' BEGIN SELECT RAISE(ABORT, 'the audit trail cannot be changed'); END;
 "#

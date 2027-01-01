@@ -48,7 +48,7 @@ priv fn adding(name: str, data: str, stdin: bool) -> u8 needs { std.sys.Host } f
     if wrong != "" { fail Stop { code: 2, text: wrong } }
     provide { bl.Log.Stderr, sql.sqlite.Open("$folder/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
-        yard.web.set_account(name, key) catch { f => fail lost(f) }
+        yard.web.set_account(name, key, "command line", "command") catch { f => fail lost(f) }
     }
     print(if stdin { "$name can log in\n" } else { "$name can log in with the password $key\n" })?
     0
@@ -75,7 +75,7 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
         if !known {
             if o.local {
                 let key = password()?
-                yard.web.set_account("admin", key) catch { f => fail lost(f) }
+                yard.web.set_account("admin", key, "server", "server") catch { f => fail lost(f) }
                 print("Log in as admin with the password $key\n")?
             } else { print("There are no users yet. Add one with buildyard user add NAME\n")? }
         }
@@ -83,8 +83,8 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
         defer stop_all(move children)
         if o.runners > 0 {
             // The token is new at each start, and only these runners know it.
-            for t in yard.web.tokens() catch { f => fail lost(f) } { if t.name == OWN { yard.web.remove_token(t.id) catch { f => fail lost(f) } } }
-            let token = yard.web.add_token(OWN, "default") catch { f => fail lost(f) }
+            for t in yard.web.tokens() catch { f => fail lost(f) } { if t.name == OWN { yard.web.remove_token(t.id, "server", "server") catch { f => fail lost(f) } } }
+            let token = yard.web.add_token(OWN, "default", "server", "server") catch { f => fail lost(f) }
             let me = std.sys.Process.self_path() catch { e => fail io(e) }
             for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
         }

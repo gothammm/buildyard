@@ -55,7 +55,7 @@ pub struct Shell { pub title: str, pub name: str, pub here: str, pub live: str =
 /// A whole page. Without a name nobody is logged in, and there is no navigation.
 pub fn page(s: Shell, body: str) -> str {
     let nav = ""
-    for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
+    for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Audit", "/audit"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
     let bar = if s.name == "" { "" } else { "<header class=\"bar\"><a class=\"home\" href=\"/\">$LOGO<b>Buildyard</b></a><nav>$nav</nav><span class=\"me\">${e(s.name)}</span></header>" }
     // The same page again cross-fades, and another one comes in: the browser tells them apart by this name.
     let called = "page-${slug_of(s.title)}"
@@ -285,13 +285,10 @@ pub fn runners_page(s: Shell, csrf: str, made: str, why: str, url: str) -> str n
     page(s, "${heading("Runners", "", "")}$shown<div class=\"box list\" data-part=\"list\">$list</div><section class=\"box\"><h2><b>Tokens</b></h2><div class=\"list\">$keys</div><form class=\"form\" method=\"post\" action=\"/tokens\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"60\"")}${field("Queue", "queue", "default", "required maxlength=\"40\" spellcheck=\"false\" autocapitalize=\"none\"")}${problem(why)}<div class=\"actions\">${button("Make token", "Making", "primary")}</div></form></section>")
 }
 
-pub fn settings_page(s: Shell, csrf: str, why: str, done: bool, log: Vec<Note>, now: i64) -> str {
-    let list = ""
-    for n in log { list.push("<div class=\"row\"><span class=\"what\"><b>${e(n.who)}</b><small class=\"whole\">${e(n.what)}</small></span><span class=\"when\"><small>${ago(n.at_ms, now)}</small></span></div>") }
-    if list == "" { list = "<div class=\"empty\"><p>Nothing was changed yet</p></div>" }
+pub fn settings_page(s: Shell, csrf: str, why: str, done: bool) -> str {
     let themes = ""
     for t in [("", "System"), ("light", "Light"), ("dark", "Dark")] { themes.push("<button name=\"theme\" value=\"${t.0}\" class=\"quiet\" aria-pressed=\"${s.theme == t.0}\"><span>${t.1}</span></button>") }
-    page(s, "${heading("Settings", "<form method=\"post\" action=\"/logout\">${token(csrf)}${button("Log out", "Logging out", "quiet")}</form>", "")}<section class=\"box\"><h2><b>Appearance</b></h2><form class=\"form\" method=\"post\" action=\"/theme\">${token(csrf)}<div class=\"actions\">$themes</div></form></section><section class=\"box\"><h2><b>Password</b></h2><form class=\"form\" method=\"post\" action=\"/password\">${token(csrf)}${field("Current password", "old", "", "type=\"password\" required autocomplete=\"current-password\"")}${field("New password", "new", "", "type=\"password\" required minlength=\"12\" autocomplete=\"new-password\"", "At least 12 characters")}${problem(why)}${if done { "<p role=\"status\">Your password is changed.</p>" } else { "" }}<div class=\"actions\">${button("Change password", "Changing", "primary")}</div></form></section><section class=\"box\"><h2><b>Changes</b><span>The last 50</span></h2><div class=\"list\">$list</div></section>")
+    page(s, "${heading("Settings", "<form method=\"post\" action=\"/logout\">${token(csrf)}${button("Log out", "Logging out", "quiet")}</form>", "")}<section class=\"box\"><h2><b>Appearance</b></h2><form class=\"form\" method=\"post\" action=\"/theme\">${token(csrf)}<div class=\"actions\">$themes</div></form></section><section class=\"box\"><h2><b>Password</b></h2><form class=\"form\" method=\"post\" action=\"/password\">${token(csrf)}${field("Current password", "old", "", "type=\"password\" required autocomplete=\"current-password\"")}${field("New password", "new", "", "type=\"password\" required minlength=\"12\" autocomplete=\"new-password\"", "At least 12 characters")}${problem(why)}${if done { "<p role=\"status\">Your password is changed.</p>" } else { "" }}<div class=\"actions\">${button("Change password", "Changing", "primary")}</div></form></section>")
 }
 
 pub fn problem_page(s: Shell, title: str, text: str) -> str { page(s, "${heading(title, "", "")}<div class=\"box empty\"><p>$text</p><a class=\"button quiet\" href=\"/\">Pipelines</a></div>") }
@@ -358,4 +355,34 @@ pub fn environment_page(s: Shell, csrf: str, p: Pipeline, x: Environment, key: s
     }
     if runs == "" { runs = "<div class=\"empty\"><p>Nothing was deployed yet</p></div>" }
     page(s, "${heading(e(x.name), "", "<a href=\"/p/${p.slug}\">${e(p.name)}</a>${if x.url == "" { "" } else { "<a href=\"${e(x.url)}\" rel=\"noreferrer\">${e(x.url)}</a>" }}")}<section class=\"box\"><h2><b>Deployments</b></h2><div class=\"list\">$runs</div></section><section class=\"box\"><h2><b>Variables and secrets</b></h2><div class=\"list\">$list</div><form class=\"form\" method=\"post\" action=\"$base/set\">${token(csrf)}${field("Name", "name", "", "required maxlength=\"100\" $plain", "An existing name gets the new value")}<label><span>Value</span><textarea name=\"value\" required rows=\"3\" $plain></textarea></label>${check("Secret", "secret", true, "Encrypted, hidden in logs, never shown again, and only for steps that name it")}${problem(wrong)}<div class=\"actions\">${button("Set", "Setting", "primary")}</div></form></section><section class=\"box\"><h2><b>Rules</b></h2>$form</section><details class=\"box\"><summary>Delete this environment</summary><form class=\"form\" method=\"post\" action=\"$base/delete\">${token(csrf)}<p>Its variables and secrets are deleted too. This cannot be undone.</p><div class=\"actions\">${button("Delete ${e(x.name)}", "Deleting", "danger")}</div></form></details>")
+}
+
+// ── Audit trail ──
+
+priv const MANY_NOTES: i64 = 100
+
+priv fn choose(label: str, name: str, now: str, all: Vec<(str, str)>) -> str {
+    let out = "<option value=\"\">All</option>"
+    for a in all { out.push("<option value=\"${e(a.0)}\"${if a.0 == now { " selected" } else { "" }}>${e(a.1)}</option>") }
+    "<label><span>$label</span><select name=\"$name\">$out</select></label>"
+}
+
+/// A value for the query of an address.
+priv fn in_address(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) { if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' { out.push_byte(b) } else { out.push("%${std.enc.hex_str([b])}") } }
+    out
+}
+
+pub fn audit_page(s: Shell, c: Chosen) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let list = ""
+    let found = notes(c, MANY_NOTES)?
+    for n in found { list.push("<div class=\"row\"><span class=\"what\"><span class=\"whole\">${e(n.what)}</span><small class=\"whole\"><b>${e(n.who)}</b>${if n.via == "page" || n.via == "runner" || n.via == n.who { "" } else { ", ${e(n.via)}" }}${if n.pipeline == "" { "" } else { " · ${e(n.pipeline)}" }} · <code>${e(n.action)}</code></small></span><time class=\"when\">${n.at}</time></div>") }
+    if list == "" { list = "<div class=\"empty\"><p>Nothing like this has happened yet</p></div>" }
+    let same = "who=${in_address(c.who)}&amp;group=${in_address(c.group)}&amp;pipeline=${in_address(c.pipeline)}"
+    let more = if found.len().to_i64() == MANY_NOTES { "<div class=\"actions\"><a class=\"button quiet\" href=\"/audit?$same&amp;before=${found[found.len() - 1].id}\">Older</a></div>" } else { "" }
+    let groups = [(g.0.clone(), g.1.clone()) for g in GROUPS]
+    let who = [(w.clone(), w.clone()) for w in people()?]
+    let pipes = [(p.slug.clone(), p.name.clone()) for p in pipelines()?]
+    page(s, "${heading("Audit trail", "<a class=\"button quiet\" href=\"/audit/file?$same\" download>Download CSV</a>", "<span>Times are UTC. Entries cannot be changed.</span>")}<form class=\"box start filter\" method=\"get\" action=\"/audit\">${choose("What", "group", c.group, groups)}${choose("Who", "who", c.who, who)}${choose("Pipeline", "pipeline", c.pipeline, pipes)}${button("Filter", "Filtering", "primary")}</form><section class=\"box\"><div class=\"list entries\">$list</div></section>$more")
 }

@@ -30,8 +30,8 @@ priv fn ready() -> (Pipeline, Token) needs { sql.Db, bl.Log, std.sys.Clock, std.
     // Zero means not yet, in the database.
     std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
     let _ = bl.db.migrate([migrations()]) catch { _ => fail bl.Fail.Internal }
-    let _ = add_token("test", "default")?
-    (add_pipeline("Blood rush", "https://example.com/a.git", "main", "default", SEALING)?, tokens()?[0].clone())
+    let _ = add_token("test", "default", "ada", "page")?
+    (add_pipeline("Blood rush", "https://example.com/a.git", "main", "default", SEALING, "ada")?, tokens()?[0].clone())
 }
 
 priv fn states(b: Build) -> str needs { sql.Db, bl.Log } fails { bl.Fail } { std.text.join([j.state.clone() for j in jobs(b.id)?], " ") }
@@ -47,7 +47,7 @@ priv fn send(body: str, tag: str) -> u16 needs { bl.Web } {
 test "pages need a login, and a wrong password does not give one" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let _ = ready()?
-        set_account("ada", KEY)?
+        set_account("ada", KEY, "ada", "command")?
         assert (get("/", "").header("location") ?? "") == "/login?back=/"
         assert get("/", "x").status == 303
         assert post("/login", "name=ada&password=wrong", "").header("set-cookie").is_none()
@@ -101,7 +101,7 @@ test "a failed step skips what waits for it, and cancel ends the rest" {
         let one = got(claim(t, ask("b"), SEALING)?)?
         finish(got(job(one.job)?)?, yard.core.Finished { result: "failed", code: "exit", happened: "It ended.", advice: "Correct it." })?
         assert states(b)? == "passed failed skipped queued"
-        cancel(build_of(b.id)?)?
+        cancel(build_of(b.id)?, "ada")?
         assert states(b)? == "passed failed skipped canceled"
         assert build_of(b.id)?.state == "canceled"
     }
@@ -111,7 +111,7 @@ test "only the runner with the lease can change a job" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, t) = ready()?
         let b = planned_build(p, t)?
-        let key = add_token("other", "default")?
+        let key = add_token("other", "default", "ada", "page")?
         let one = got(claim(t, ask("b"), SEALING)?)?
         assert beat(one.job, key, std.text.repeat("b", 64)) == 200
         assert beat(one.job, key, std.text.repeat("c", 64)) == 409
@@ -141,7 +141,7 @@ test "addresses and branches that Git could take for something else are refused"
 test "a stranger cannot lock out a browser that has logged in before" {
     provide { World } {
         let _ = ready()?
-        set_account("ada", KEY)?
+        set_account("ada", KEY, "ada", "command")?
         let device = device_of(SEALING, "ada", device_mark(SEALING, "ada")?)?
         assert device != "" && device_of(SEALING, "bob", device_mark(SEALING, "ada")?)? == "" && device_of(SEALING, "ada", std.text.repeat("a", 128))? == ""
         for _ in 0..5 { assert (try log_in("ada", "wrong", "")) is .Err(.Unauthorized) }
@@ -213,7 +213,7 @@ test "a step of an environment waits for a person, and only the steps that name 
         assert got(build(p.id, b.number)?)?.state == "passed"
         // Neither the database nor the list of changes has the value.
         for v in variables(got(environment(p.id, "production")?)?.id)? { assert !v.sealed.contains(SECRET) && (v.secret == 0 || shown_value(SEALING, v)?.is_none()) }
-        for n in notes(50)? { assert !n.what.contains(SECRET) }
+        for n in notes(Chosen {}, 50)? { assert !n.what.contains(SECRET) }
     }
 }
 
@@ -274,14 +274,14 @@ test "the branch, the queue and the name of an environment are checked" {
         assert step_of(thief, "steal")?.reason == "environment_denied"
         let host = planned_with(p, t, "steps:\n  - key: steal\n    run: env\n    sandbox: host\n    environment: production\n", "main", "f")?
         assert step_of(host, "steal")?.reason == "environment_denied"
-        assert (try add_pipeline("Other", "https://example.com/b.git", "main", "deploy", SEALING)) is .Err(_)
+        assert (try add_pipeline("Other", "https://example.com/b.git", "main", "deploy", SEALING, "ada")) is .Err(_)
     }
 }
 
 test "a queue that becomes reserved after planning is closed for steps without the environment" {
     provide { World } {
         let (p, t) = ready()?
-        let _ = add_token("deploy", "deploy")?
+        let _ = add_token("deploy", "deploy", "ada", "page")?
         let b = planned_with(p, t, "image: alpine\nsteps:\n  - key: steal\n    run: env\n    queue: deploy\n", "main", "a")?
         let _ = production(p, 0, "deploy")?
         let other = t.clone()
@@ -305,14 +305,14 @@ test "one step at a time runs in an environment" {
 test "only a person in a browser can approve, and pages never show a secret" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, t) = ready()?
-        set_account("ada", KEY)?
+        set_account("ada", KEY, "ada", "command")?
         let _ = production(p, 1)?
         let b = planned_with(p, t, DEPLOY, "main", "a")?
         let j = step_of(b, "deploy")?
         let key = log_in("ada", KEY, "")?
         let at = "/p/blood-rush/${b.number}/decide"
         let body = "job=${j.id}&decision=approve&spec=${spec_hash(b, j)?}"
-        let token = add_token("other", "default")?
+        let token = add_token("other", "default", "ada", "page")?
         assert bl.Web.respond(bl.Req.post(at, body.clone()).with_header("host", HOST).with_header("content-type", "application/x-www-form-urlencoded").with_header("authorization", "Bearer $token")).status != 200
         assert post(at, body, "").status != 200 && post(at, body, key).status == 403
         assert step_of(b, "deploy")?.state == "blocked"
@@ -321,6 +321,77 @@ test "only a person in a browser can approve, and pages never show a secret" {
         let env = get("/p/blood-rush/environments/production", key)
         assert env.status == 200 && env.body.contains("<small>Secret</small>") && !env.body.contains(SECRET)
         assert get("/p/blood-rush/environments/new", key).status == 200 && get("/p/blood-rush/environments/none", key).status == 404
-        assert get("/settings", key).body.contains("Set the secret TOKEN of production")
+        assert get("/audit", key).body.contains("Set the secret TOKEN of production")
     }
+}
+
+// ── Audit trail ──
+
+/// The actions so far, the oldest first.
+priv fn actions(c: Chosen) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let all = notes(c, 100)?
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(all[all.len() - 1 - i].action.clone()) }
+    std.text.join(out, " ")
+}
+
+test "every action is in the audit trail, once, with who did it" {
+    provide { World } {
+        let (p, t) = ready()?
+        let x = production(p, 1)?
+        let b = planned_with(p, t, DEPLOY, "main", "a")?
+        approve(b, "deploy")?
+        let w = got(claim(t, ask("b"), SEALING)?)?
+        // The same claim again is the same deployment.
+        let _ = claim(t, ask("b"), SEALING)?
+        finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        cancel(build_of(b.id)?, "eve")?
+        cancel(build_of(b.id)?, "eve")?
+        save_environment(Environment { branches: "main", ..x.clone() }, "eve")?
+        remove_environment(x, "eve")?
+        remove_token(t.id, "eve", "page")?
+        assert actions(Chosen {})? == "access.token_added pipeline.added environment.added environment.secret_set environment.variable_set build.started approval.approved deploy.started deploy.passed build.canceled environment.changed environment.deleted access.token_deleted"
+        assert actions(Chosen { who: "eve", group: "environment" })? == "environment.changed environment.deleted"
+        assert actions(Chosen { group: "deploy", pipeline: "blood-rush" })? == "deploy.started deploy.passed" && actions(Chosen { pipeline: "other" })? == ""
+        assert notes(Chosen { group: "environment", who: "eve" }, 2)?[1].what == "Changed the environment production: branches from \"main release/*\" to \"main\""
+    }
+}
+
+test "the database refuses to change the audit trail" {
+    provide { World } {
+        let _ = ready()?
+        let before = actions(Chosen {})?
+        assert (try change("UPDATE audit SET who = 'eve'", [])) is .Err(_)
+        assert (try change("DELETE FROM audit", [])) is .Err(_)
+        assert actions(Chosen {})? == before
+        // If the entry cannot be written, the change is not made.
+        let _ = change("CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'full'); END", [])?
+        assert (try add_token("secretly", "default", "eve", "page")) is .Err(_)
+        assert tokens()?.len() == 1
+    }
+}
+
+test "logins are in the audit trail, and what was typed is not" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "command line", "command")?
+        let _ = post("/login", "name=my-password-typed-here&password=x", "")
+        let _ = post("/login", "name=ada&password=wrong-password", "")
+        let key = log_in("ada", KEY, "")?
+        log_out(key, "ada")?
+        assert actions(Chosen { group: "access" })? == "access.token_added access.user_added access.login_refused access.login_refused access.login access.logout"
+        let again = log_in("ada", KEY, "")?
+        let file = get("/audit/file", again)
+        assert file.status == 200 && !csv(notes(Chosen {}, 100)?).contains("typed-here") && !csv(notes(Chosen {}, 100)?).contains("wrong-password") && !csv(notes(Chosen {}, 100)?).contains(KEY)
+        assert get("/audit/file", "").status == 303 && get("/audit", "").status == 303
+        // Strangers cause the refused ones, so these go after 90 days, and nothing else does.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 91 * 86_400 * 1_000_000_000 })
+        tidy("/d")?
+        assert actions(Chosen { group: "access" })? == "access.token_added access.user_added access.login access.logout access.login"
+    }
+}
+
+test "a spreadsheet does not run what is in the audit trail" {
+    let n = Note { id: 1, at: "2027-01-01 00:00:00", who: "=cmd()", via: "page", action: "a.b", pipeline: "", what: "say \"hi\"" }
+    assert csv([n]).ends_with("1,2027-01-01 00:00:00,\"'=cmd()\",\"page\",\"a.b\",\"\",\"say \"\"hi\"\"\"\r\n")
 }

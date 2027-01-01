@@ -112,7 +112,8 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.Clai
                 if cause is .Some(c) { refuse(j, c)?; continue }
             }
             // One job at a time in an environment.
-            let taken = change("UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued' AND (environment_id = 0 OR NOT EXISTS (SELECT 1 FROM jobs o WHERE o.environment_id = jobs.environment_id AND o.state = 'running'))", [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])?
+            let sets = "UPDATE jobs SET state = 'running', runner = ?, lease = ?, lease_ms = ?, started_ms = ? WHERE id = ? AND state = 'queued' AND (environment_id = 0 OR NOT EXISTS (SELECT 1 FROM jobs o WHERE o.environment_id = jobs.environment_id AND o.state = 'running'))"
+            let taken = if j.environment_id > 0 { acted(sets, [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)], deployment(b, j, a.name, "started")?)? } else { change(sets, [sql.text(a.name), sql.text(lease), sql.int(now + LEASE_MS), sql.int(now), sql.int(j.id)])? }
             if taken == 0 { continue }
             let _ = change("UPDATE builds SET started_ms = ? WHERE id = ? AND started_ms = 0", [sql.int(now), sql.int(b.id)])?
             if j.environment_id > 0 { supersede(j, now)? }
@@ -121,6 +122,10 @@ pub fn claim(t: Token, a: yard.core.ClaimAsk, key: str) -> Option<yard.core.Clai
         }
     }
     .None
+}
+
+priv fn deployment(b: Build, j: Job, who: str, now_is: str) -> Act needs { sql.Db, bl.Log } fails { bl.Fail } {
+    Act { who: who.clone(), via: if who == "server" { "server" } else { "runner" }, action: "deploy.${now_is.split(":")[0]}", pipeline: pipeline_of(b.pipeline_id)?.slug, what: "Step ${j.step} in ${j.environment} $now_is, build #${b.number}, commit ${b.commit_sha}" }
 }
 
 /// Why a queued step must not start after all. Everything that was checked before is checked again here, the last place before it runs.
@@ -316,7 +321,9 @@ priv fn short(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else 
 pub fn finish(j: Job, a: yard.core.Finished) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let asked = build_of(j.build_id)?.cancel_ms > 0
     let state = if asked && a.result != "passed" { "canceled" } else if a.result == "passed" { "passed" } else { "failed" }
-    let _ = change("UPDATE jobs SET state = ?, reason = ?, happened = ?, advice = ?, command = ?, error_line = ?, prepare_ms = ?, run_ms = ?, finished_ms = ?, lease_ms = 0 WHERE id = ? AND state = 'running'", [sql.text(state), sql.text(if state == "canceled" { "cancel" } else { short(a.code, 40) }), sql.text(short(a.happened, 4_000)), sql.text(short(a.advice, 1_000)), sql.text(short(a.command, 1_000)), sql.int(std.num.max(a.error_line, 0)), sql.int(std.num.max(a.prepare_ms, 0)), sql.int(std.num.max(a.run_ms, 0)), sql.int(now_ms()), sql.int(j.id)])?
+    let sets = "UPDATE jobs SET state = ?, reason = ?, happened = ?, advice = ?, command = ?, error_line = ?, prepare_ms = ?, run_ms = ?, finished_ms = ?, lease_ms = 0 WHERE id = ? AND state = 'running'"
+    let now = [sql.text(state), sql.text(if state == "canceled" { "cancel" } else { short(a.code, 40) }), sql.text(short(a.happened, 4_000)), sql.text(short(a.advice, 1_000)), sql.text(short(a.command, 1_000)), sql.int(std.num.max(a.error_line, 0)), sql.int(std.num.max(a.prepare_ms, 0)), sql.int(std.num.max(a.run_ms, 0)), sql.int(now_ms()), sql.int(j.id)]
+    let _ = if j.environment_id > 0 { acted(sets, now, deployment(build_of(j.build_id)?, j, if j.runner == "" { "server" } else { j.runner }, if a.code == "" { state } else { "$state: ${short(a.code, 40)}" })?)? } else { change(sets, now)? }
     settle(j.build_id)?
 }
 
@@ -329,9 +336,11 @@ pub fn tidy(data: str) needs { sql.Db, bl.Log, std.sys.Fs, bl.Live, std.sys.Cloc
         finish(j, yard.core.Finished.failed(.NoRunner { queue: j.queue.clone() }))?
     }
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE state = 'blocked' AND queued_ms < ?", [sql.int(now - 7 * DAY_MS)])? {
-        end_early(j.id, "canceled", "approval_expired", now)?
+        let b = build_of(j.build_id)?
+        let _ = acted("UPDATE jobs SET state = 'canceled', reason = 'approval_expired', finished_ms = ? WHERE id = ? AND state = 'blocked'", [sql.int(now), sql.int(j.id)], Act { who: "server", via: "server", action: "approval.expired", pipeline: pipeline_of(b.pipeline_id)?.slug, what: "Nobody approved ${j.step}, build #${b.number}, in 7 days" })?
         settle(j.build_id)?
     }
+    let _ = change("DELETE FROM audit WHERE action = 'access.login_refused' AND at_ms < ?", [sql.int(now - 90 * DAY_MS)])?
     // Outputs are only for the steps of the same build.
     for j in rows_of<Job>("SELECT $J FROM jobs WHERE out_bytes > 0 AND build_id IN (SELECT id FROM builds WHERE finished_ms > 0 AND finished_ms < ?) LIMIT 20", [sql.int(now - DAY_MS)])? {
         std.sys.Fs.remove(out_path(data, j.id)) ?? ()

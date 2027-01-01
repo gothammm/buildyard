@@ -19,6 +19,7 @@ Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood)
 - **A sandbox for every step.** Steps run in Docker containers with limits on memory, processors, disk space and time. With [gVisor](https://gvisor.dev) installed, they use it by themselves.
 - **Deployments with approval.** An environment has its own secrets and says which branches can deploy. A person sees the commands and the commit before they approve.
 - **Secrets stay secret.** Encrypted, never shown again, hidden in logs, and only for the steps that name them.
+- **Audit trail.** Who started, approved, deployed or changed what, and when. Entries cannot be edited, and download as CSV.
 - **Caches that stay.** `cache: [npm]` keeps a folder between builds, one for each step. Other branches never write to the cache of the default branch.
 - **Live logs, any length.** The page follows the log as it is written and draws only the lines in view.
 - **Exact failures.** The command, its line in the pipeline file, the cause such as out of memory or a timeout, and the log line that looks like the error.

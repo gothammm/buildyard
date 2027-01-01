@@ -51,11 +51,12 @@ pub fn wrong_account(name: str, password: str) -> str {
     ""
 }
 
-/// Adds a person, or gives the one with this name another password and ends their sessions.
-pub fn set_account(name: str, password: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+/// Adds a person, or gives the one with this name another password and ends their sessions. `who` does it, and `via` is page, command or server.
+pub fn set_account(name: str, password: str, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let salt = std.sys.Random.bytes(16) catch { _ => fail bl.Fail.Internal }
     let stored = sealed(password, salt)?
-    let _ = change("INSERT INTO users (name, password, created_ms) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.int(now_ms())])?
+    let known = count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? > 0
+    let _ = acted("INSERT INTO users (name, password, created_ms) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, what: if known { "Changed the password of $name" } else { "Added the user $name" } })?
     let _ = change("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = ?)", [sql.text(name)])?
 }
 
@@ -78,9 +79,12 @@ pub fn log_in(name: str, password: str, device: str) -> str needs { sql.Db, bl.L
     let good = match found { .Some(u) => matches(password, u.password), .None => { let _ = matches(password, "argon2id$$$MEMORY_KIB$$$PASSES$$00000000000000000000000000000000$$00"); false } }
     if !good {
         let _ = change("INSERT INTO refused (at_ms, name) VALUES (?, ?)", [sql.int(now), sql.text(who)])?
+        // What was typed as an unknown name is not written down: it could be a password.
+        record(Act { who: if found is .Some(u) { u.name.clone() } else { "unknown" }, action: "access.login_refused", what: if found.is_some() { "Login refused, wrong password" } else { "Login refused, there is no such user" } })?
         fail .Unauthorized
     }
     let .Some(u) = found else { fail .Unauthorized }
+    record(Act { who: u.name.clone(), action: "access.login", what: "Logged in" })?
     new_session(u.id)?
 }
 
@@ -97,21 +101,23 @@ pub fn person(key: str) -> Option<User> needs { sql.Db, bl.Log, std.sys.Clock } 
     row_of<User>("SELECT u.id AS id, u.name AS name, u.password AS password FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.expires_ms > ?", [sql.text(hash(key)), sql.int(now_ms())])?
 }
 
-pub fn log_out(key: str) needs { sql.Db, bl.Log } fails { bl.Fail } { let _ = change("DELETE FROM sessions WHERE id = ?", [sql.text(hash(key))])? }
+pub fn log_out(key: str, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } { let _ = acted("DELETE FROM sessions WHERE id = ?", [sql.text(hash(key))], Act { who: who.clone(), action: "access.logout", what: "Logged out" })? }
 
 @derive(sql.Row)
 pub struct Token { pub id: i64, pub name: str, pub queue: str, pub created_ms: i64 }
 
 /// A token with which runners take the jobs of a queue. This is the only time that it is shown.
-pub fn add_token(name: str, queue: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+pub fn add_token(name: str, queue: str, who: str, via: str) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
     let key = "yard_${secret()?}"
-    let _ = change("INSERT INTO tokens (hash, name, queue, created_ms) VALUES (?, ?, ?, ?)", [sql.text(hash(key)), sql.text(name), sql.text(queue), sql.int(now_ms())])?
+    let _ = acted("INSERT INTO tokens (hash, name, queue, created_ms) VALUES (?, ?, ?, ?)", [sql.text(hash(key)), sql.text(name), sql.text(queue), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: "access.token_added", what: "Made the runner token $name for the queue $queue" })?
     key
 }
 
 pub fn tokens() -> Vec<Token> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Token>("SELECT id, name, queue, created_ms FROM tokens ORDER BY id", [])? }
 
-pub fn remove_token(id: i64) needs { sql.Db, bl.Log } fails { bl.Fail } { let _ = change("DELETE FROM tokens WHERE id = ?", [sql.int(id)])? }
+pub fn remove_token(id: i64, who: str, via: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    for t in tokens()? { if t.id == id { let _ = acted("DELETE FROM tokens WHERE id = ?", [sql.int(id)], Act { who: who.clone(), via: via.clone(), action: "access.token_deleted", what: "Deleted the runner token ${t.name} of the queue ${t.queue}" })? } }
+}
 
 /// The token of a runner in `authorization: Bearer`. A session of a browser never counts.
 pub fn runner_token(req: bl.Req) -> Token needs { sql.Db, bl.Log } fails { bl.Fail } {

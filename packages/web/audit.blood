@@ -1,0 +1,59 @@
+/// The audit trail: who did what, when and how. An entry is in the same transaction as what it tells of, so there is never one without the other.
+/// The database refuses to change or delete entries. Values of variables and secrets, passwords and tokens are never in it.
+namespace yard.web
+
+@derive(sql.Row)
+pub struct Note { pub id: i64, pub at: str, pub who: str, pub via: str, pub action: str, pub pipeline: str, pub what: str }
+
+/// `via` is page, webhook, command, runner or server. The part of `action` before the dot is one of `GROUPS`.
+pub struct Act { pub who: str, pub via: str = "page", pub action: str, pub pipeline: str = "", pub what: str }
+
+pub const GROUPS: [(str, str); 6] = [("build", "Builds"), ("deploy", "Deployments"), ("approval", "Approvals"), ("environment", "Environments and secrets"), ("pipeline", "Pipelines"), ("access", "Logins, people and tokens")]
+
+/// Writes an entry. Call it in the transaction of the change.
+priv fn write(a: Act, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO audit (at_ms, who, via, action, pipeline, what) VALUES (?, ?, ?, ?, ?, ?)", [sql.int(now), sql.text(a.who), sql.text(a.via), sql.text(a.action), sql.text(a.pipeline), sql.text(short(a.what, 1_000))])?
+}
+
+/// Writes an entry for something that changes no other table.
+priv fn record(a: Act) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    write(a, now_ms()) catch { x => fail broken(x) }
+}
+
+/// Runs a statement together with its entry, and says how many rows it changed. Without any there is no entry.
+priv fn acted(s: str, params: [sql.Val], a: Act) -> i64 needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        let n = sql.exec(s, params)?
+        if n > 0 { write(a, now)? }
+        n
+    } } catch { x => fail broken(x) }
+}
+
+/// What to show. Empty is everything, and `before` is the id of the last entry of the page before.
+pub struct Chosen { pub who: str = "", pub group: str = "", pub pipeline: str = "", pub before: i64 = 0 }
+
+pub fn notes(c: Chosen, many: i64) -> Vec<Note> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let group = ""
+    for g in GROUPS { if g.0 == c.group { group = "${g.0}.%" } }
+    rows_of<Note>("SELECT id, strftime('%Y-%m-%d %H:%M:%S', at_ms / 1000, 'unixepoch') AS at, who, via, action, pipeline, what FROM audit WHERE (? = '' OR who = ?) AND (? = '' OR action LIKE ?) AND (? = '' OR pipeline = ?) AND (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?", [sql.text(c.who), sql.text(c.who), sql.text(group), sql.text(group), sql.text(c.pipeline), sql.text(c.pipeline), sql.int(c.before), sql.int(c.before), sql.int(many)])?
+}
+
+@derive(sql.Row)
+priv struct Word { word: str }
+
+priv fn words(s: str) -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } { [w.word.clone() for w in rows_of<Word>(s, [])?] }
+pub fn people() -> Vec<str> needs { sql.Db, bl.Log } fails { bl.Fail } { words("SELECT DISTINCT who AS word FROM audit ORDER BY who LIMIT 500")? }
+
+/// A table for other programs. Spreadsheets would run a text that starts like a formula, so those get a ' before.
+pub fn csv(list: Vec<Note>) -> str {
+    let out = "id,time_utc,who,via,action,pipeline,what\r\n"
+    for n in list { out.push("${n.id},${n.at},${cell(n.who)},${cell(n.via)},${cell(n.action)},${cell(n.pipeline)},${cell(n.what)}\r\n") }
+    out
+}
+
+priv fn cell(s: str) -> str {
+    let risky = false
+    for c in ["=", "+", "-", "@", "\t", "\r"] { if s.starts_with(c) { risky = true } }
+    "\"${if risky { "'" } else { "" }}${s.replace("\"", "\"\"")}\""
+}
