@@ -18,6 +18,7 @@ priv const LOST: u32 = 12
 priv const ROWS_LOST: u32 = 13
 priv const CLICKED: u32 = 14
 priv const LOADED: u32 = 15
+priv const TURNED: u32 = 16
 
 priv const LINE: f64 = 24.0
 /// Rows that are fetched at once, and how many of them are above the first that can be seen.
@@ -41,8 +42,10 @@ pub fn page_run(what: u32, kept: u32, event: u32) needs { Browser } {
             t.get("dataset").set("since", js_number(ms))
             t.set("textContent", js(yard.core.clock(ms.to_u64() / 1000)))
         }
+        // A tab that nobody sees asks for nothing until somebody looks at it.
+        TURNED => if !document().get("hidden").yes() { page_run(CHANGED, 0, 0) }
         // Many changes in a moment make one request.
-        CHANGED => if !root().has("data-soon") { let _ = root().call("setAttribute", [js("data-soon"), js("")]); let _ = WINDOW.call("setTimeout", [on(RENEW, NOTHING), js_number(300.0)]) }
+        CHANGED => if !root().has("data-soon") && !document().get("hidden").yes() { let _ = root().call("setAttribute", [js("data-soon"), js("")]); let _ = WINDOW.call("setTimeout", [on(RENEW, NOTHING), js_number(300.0)]) }
         RENEW => {
             let _ = root().call("removeAttribute", [js("data-soon")])
             then(WINDOW.call("fetch", [WINDOW.get("location").get("href")]), NEWER, LOST, NOTHING)
@@ -86,6 +89,7 @@ priv fn start() needs { Browser } {
         events.listen("log", LOGGED)
         // Also after the connection was lost: something may have changed in between.
         events.listen("bl-open", CHANGED)
+        document().listen("visibilitychange", TURNED)
         // When a runner is lost, only a request finds out.
         let _ = WINDOW.call("setInterval", [on(CHANGED, NOTHING), js_number(20000.0)])
     }

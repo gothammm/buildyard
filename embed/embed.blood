@@ -12,11 +12,12 @@ priv const FILES: [(str, str, str); 7] = [
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     let all: Vec<u8> = []
-    let out = "/// Written by `embed` from `web/`. Do not change it by hand.\nnamespace yard.web\n\n/// The type and the content, as base64.\npriv fn asset(name: str) -> Option<(str, str)> {\n    match name {\n"
+    let out = "/// Written by `embed` from `web/`. Do not change it by hand.\nnamespace yard.web\n\n/// The type and the content, as base64. Everything but the fonts, which are compressed already, is packed with gzip.\npriv fn asset(name: str) -> Option<(str, str)> {\n    match name {\n"
     for f in FILES {
         let bytes = std.sys.Fs.read("web/${f.1}")?
         for b in bytes { all.push(b) }
-        out.push("        \"${f.0}\" => .Some((\"${f.2}\", \"${std.enc.base64_str(bytes, .Standard)}\"))\n")
+        let kept = if f.2 == "font/woff2" { bytes } else { std.compress.gzip.compress_level(bytes, 9) }
+        out.push("        \"${f.0}\" => .Some((\"${f.2}\", \"${std.enc.base64_str(kept, .Standard)}\"))\n")
     }
     let id = std.enc.hex_32(std.crypto.sha256(all))
     out.push("        _ => .None\n    }\n}\n\n/// Changes with the files, so that browsers can keep them for ever.\npriv fn version() -> str { \"${id[0..12]}\" }\n")

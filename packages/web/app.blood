@@ -130,7 +130,12 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         .File => {
             let .Some(a) = asset(req.param("name") ?? "") else { fail bl.Fail.NotFound }
             let data = std.enc.base64_decode_vec(std.bytes.of_str(a.1), .Standard) catch { _ => fail bl.Fail.Internal }
-            return bl.Resp.bytes(200, move data, a.0).with_header("cache-control", if a.0 == "application/wasm" { "no-cache" } else { "max-age=31536000, immutable" })
+            // An address with a version always has the same content. Tabs of older versions ask for page.wasm without one.
+            let keep = if a.0 == "application/wasm" && req.query("v").is_none() { "no-cache" } else { "max-age=31536000, immutable" }
+            if a.0 == "font/woff2" { return bl.Resp.bytes(200, move data, a.0).with_header("cache-control", keep) }
+            if (req.header("accept-encoding") ?? "").contains("gzip") { return bl.Resp.bytes(200, move data, a.0).with_header("cache-control", keep).with_header("content-encoding", "gzip").with_header("vary", "accept-encoding") }
+            let plain = std.compress.gzip.decompress(data, 4_194_304) catch { _ => fail bl.Fail.Internal }
+            return bl.Resp.bytes(200, move plain, a.0).with_header("cache-control", keep).with_header("vary", "accept-encoding")
         }
         .Login => return bl.Resp.html(200, login_page("", "", own_path(req.query("back") ?? "/")))
         .DoLogin => {

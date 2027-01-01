@@ -158,6 +158,92 @@ test "a runner that says goodbye is offline at once, and only one of the same qu
     }
 }
 
+priv fn later(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.Duration { ns: seconds * 1_000_000_000 }) }
+
+test "a deleted token stops its runners and ends their jobs, and a deployment keeps its environment until the runner has stopped" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, _) = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        let page = log_in("ada", KEY, "")?
+        let form = "csrf_token=${bl.csrf_token(bl.Session { id: page.clone(), data: "" })}"
+        let _ = production(p, 0)?
+        let key = add_token("gone", "default", "ada", "page")?
+        let all = tokens()?
+        let (stays, gone) = (all[0].clone(), all[1].clone())
+        let b = planned_with(p, stays, "concurrency: 3\nimage: alpine\nsteps:\n  - key: deploy\n    run: a\n    environment: production\n    depends_on: []\n  - key: test\n    run: b\n    depends_on: []\n  - key: lint\n    run: c\n    depends_on: []\n", "main", "a")?
+        let one = got(claim(gone, ask("b"), SEALING)?)?
+        let two = got(claim(gone, ask("c"), SEALING)?)?
+        let other = got(claim(stays, ask("d"), SEALING)?)?
+        assert states(b)? == "passed running running running" && beat(two.job, key, std.text.repeat("c", 64)) == 200
+        assert post("/tokens/${gone.id}/remove", form, page).status == 303
+        assert beat(two.job, key, std.text.repeat("c", 64)) == 401 && nothing_for(key, "b") == ""
+        // The step ends at once and says why. The one of the other token goes on.
+        assert states(b)? == "passed running failed running"
+        let j = got(job(two.job)?)?
+        assert j.reason == "runner_lost" && j.happened.contains("token of the runner was deleted")
+        let list = get("/runners", page).body
+        assert !list.contains("runner-b") && !list.contains("runner-c") && list.contains("runner-d")
+        // The runner may still deploy for a moment, so nothing else can. A new token with the same id changes nothing.
+        let _ = add_token("new", "default", "ada", "page")?
+        let next = planned_with(p, stays, DEPLOY.replace("    secrets: [TOKEN]\n", ""), "main", "e")?
+        assert claim(stays, ask("f"), SEALING)?.is_none() && states(next)? == "passed queued waiting"
+        later(61)
+        let _ = claim(stays, ask("d"), SEALING)?
+        tidy("/d")?
+        assert got(job(one.job)?)?.happened.contains("token of the runner was deleted") && got(job(other.job)?)?.happened.contains("stopped answering")
+        assert got(claim(stays, ask("f"), SEALING)?)?.environment == "production"
+    }
+}
+
+test "a runner that is gone is offline soon, and leaves the list after a day" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        let page = log_in("ada", KEY, "")?
+        let key = add_token("one", "default", "ada", "page")?
+        let _ = nothing_for(key, "b")
+        for _ in 0..3 { later(10); let _ = nothing_for(key, "b"); assert get("/runners", page).body.contains("Online") }
+        later(31)
+        let list = get("/runners", page).body
+        assert list.contains("Offline") && !list.contains("Online") && list.contains("runner-b")
+        later(86_400)
+        tidy("/d")?
+        assert !get("/runners", page).body.contains("runner-b")
+    }
+}
+
+test "old builds go, but not the newest of a pipeline and not what is deployed" {
+    provide { World } {
+        let (p, t) = ready()?
+        let _ = production(p, 0)?
+        let plain = "image: alpine\nsteps:\n  - key: test\n    run: a\n"
+        for c in ["a", "b", "c", "d"] {
+            let _ = planned_with(p, t, if c == "a" { "${plain}    environment: production\n" } else { plain }, "main", c)?
+            let w = got(claim(t, ask("f"), SEALING)?)?
+            finish(got(job(w.job)?)?, yard.core.Finished { result: "passed" })?
+        }
+        tidy("/d")?
+        assert builds(p.id, "", 9)?.rows.len() == 4
+        later(91 * 86_400)
+        tidy("/d")?
+        assert std.text.join(["${b.number}" for b in builds(p.id, "", 9)?.rows], " ") == "4 1"
+        assert count("SELECT count(*) AS n FROM jobs", [])? == 4
+    }
+}
+
+test "the files of the pages are small, and a browser without gzip gets them too" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        for name in ["start.js", "style.css", "icon.svg", "page.wasm"] {
+            let plain = bl.Web.respond(bl.Req.get("/files/$name?v=1").with_header("host", HOST))
+            let packed = bl.Web.respond(bl.Req.get("/files/$name?v=1").with_header("host", HOST).with_header("accept-encoding", "gzip, br"))
+            assert plain.status == 200 && plain.header("content-encoding").is_none() && (packed.header("content-encoding") ?? "") == "gzip"
+            assert packed.data.len() < plain.data.len() && (packed.header("cache-control") ?? "").contains("immutable")
+            assert (std.compress.gzip.decompress(packed.data, 1_000_000) ?? Vec.new<u8>()) == plain.data
+        }
+        assert (bl.Web.respond(bl.Req.get("/files/page.wasm").with_header("host", HOST)).header("cache-control") ?? "") == "no-cache"
+    }
+}
+
 test "a webhook needs its signature and starts one build for each delivery" {
     provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
         let (p, _) = ready()?
