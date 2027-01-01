@@ -28,12 +28,13 @@ main { gap: 0; padding: 0 32px } footer { display: flex; align-items: center; ga
 .more { display: grid; grid-template-columns: 1fr 1fr; gap: 24px 48px; margin-top: 32px; padding: 0 } .more dt { font: 20px/24px Head, sans-serif; color: var(--ink) } .more dd { margin-top: 4px; color: var(--muted) }
 .install { position: relative; padding: 48px 0 96px } .install::before { bottom: auto; height: 52px } .install > .box { position: relative; display: flex; align-items: center; gap: 48px; padding: 48px; border-color: var(--ok) } .install .box > div { flex: 1; display: grid; gap: 12px } .install .actions { margin-top: 4px }
 .install pre { flex: none; width: 624px; padding: 24px; border: 2px solid var(--line); background: var(--bg); clip-path: var(--notch); line-height: 28px }
-/* The pipe fills while the page scrolls, and a step passes when it is reached. Without support, all is done from the start. */
+/* The pipe fills while the page scrolls, and a step passes when the pipe reaches it. Without support, all is done from the start. */
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: view()) {
     .step, .install { background: linear-gradient(var(--line), var(--line)) 24px 0 / 8px 100% no-repeat } .install { background-size: 8px 52px }
-    .step::before, .install::before { animation: fill linear both; animation-timeline: view(); animation-range: entry 40% cover 60% } .install::before { animation-range: entry 0% entry 40% }
-    .mark { animation: reach linear both; animation-timeline: view(); animation-range: cover 30% cover 38% } .mark .icon { animation: show linear both; animation-timeline: view(); animation-range: cover 32% cover 40% }
+    /* One line across the screen for all: the pipe is full above it, so its pieces never fill out of order. */
+    .step::before, .install::before, .mark, .mark .icon { animation: fill linear both; animation-timeline: view(block 0px min(35%, 320px)); animation-range: entry-crossing 0% entry-crossing 100% }
+    .mark { animation-name: reach } .mark .icon { animation-name: show }
     .cache i { animation: grow linear both; animation-timeline: view(); animation-range: entry 0% cover 35% }
   }
   .hero .blocks path { animation: land .25s cubic-bezier(.2, .8, .3, 1) both } .hero .blocks path:nth-child(2) { animation-delay: .15s } .hero .blocks path:nth-child(3) { animation: land-half .25s .3s cubic-bezier(.2, .8, .3, 1) both }
