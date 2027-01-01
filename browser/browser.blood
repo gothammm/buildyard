@@ -16,6 +16,8 @@ priv const ROWS: u32 = 10
 priv const ROWS_TEXT: u32 = 11
 priv const LOST: u32 = 12
 priv const ROWS_LOST: u32 = 13
+priv const CLICKED: u32 = 14
+priv const LOADED: u32 = 15
 
 priv const LINE: f64 = 24.0
 /// Rows that are fetched at once, and how many of them are above the first that can be seen.
@@ -30,6 +32,8 @@ pub fn page_run(what: u32, kept: u32, event: u32) needs { Browser } {
     match what {
         START => start()
         SUBMIT => busy(e)
+        CLICKED => leave(e)
+        LOADED => { let _ = root().call("removeAttribute", [js("data-loading")]) }
         // The browser can bring back a page as it was when it was left.
         SHOWN => if e.get("persisted").yes() { let _ = WINDOW.get("location").call("reload", []) }
         SECOND => for t in document().many("time[data-since]") {
@@ -72,6 +76,7 @@ pub fn page_run(what: u32, kept: u32, event: u32) needs { Browser } {
 
 priv fn start() needs { Browser } {
     document().listen("submit", SUBMIT)
+    document().listen("click", CLICKED)
     WINDOW.listen("pageshow", SHOWN)
     let _ = WINDOW.call("setInterval", [on(SECOND, NOTHING), js_number(1000.0)])
     let live = document().one("main[data-live]")
@@ -151,6 +156,16 @@ priv fn busy(e: Js) needs { Browser } {
     if by.has("name") { let _ = form.call("append", [hidden(by)]) }
     let near = by.around(".actions")
     for b in (if near.there() { near } else { form }).many("button") { b.set("disabled", js_bool(true)) }
+}
+
+/// A link to another page was chosen, so something loads now. Not for one that opens a new tab or saves a file.
+priv fn leave(e: Js) needs { Browser } {
+    for key in ["defaultPrevented", "ctrlKey", "metaKey", "shiftKey", "altKey", "button"] { if e.get(key).yes() { return } }
+    let a = e.get("target").around("a[href]")
+    if !a.there() || a.has("download") || a.has("target") || a.get("origin").text() != WINDOW.get("location").get("origin").text() { return }
+    let _ = root().call("setAttribute", [js("data-loading"), js("")])
+    // A person can stop the loading, and the browser does not say so.
+    let _ = WINDOW.call("setTimeout", [on(LOADED, NOTHING), js_number(20000.0)])
 }
 
 priv fn hidden(by: Js) -> Js needs { Browser } {

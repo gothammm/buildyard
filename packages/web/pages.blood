@@ -11,10 +11,10 @@ priv fn rows_path(rows: [str]) -> str {
 
 /// The pixel icon of a state, 8 by 8.
 pub fn icon(state: str) -> str {
+    if state == "running" || state == "canceling" { return STACK.replace("icon", "icon $state") }
     let rows: [str; 8] = match state {
         "passed" => ["........", ".......#", "......##", "#....##.", "##..##..", ".####...", "..##....", "........"]
         "failed" => ["##....##", "###..###", ".######.", "..####..", "..####..", ".######.", "###..###", "##....##"]
-        "running" | "canceling" => ["..####..", ".#....#.", "#......#", "#......#", "........", "........", "........", "........"]
         "queued" => ["........", "........", "........", "##.##.##", "##.##.##", "........", "........", "........"]
         "skipped" => ["........", "#..#..##", "##.##.##", "########", "########", "##.##.##", "#..#..##", "........"]
         "blocked" => ["..####..", ".#....#.", ".#....#.", "########", "###..###", "###..###", "########", "........"]
@@ -23,6 +23,12 @@ pub fn icon(state: str) -> str {
     }
     "<svg class=\"icon ${e(state)}\" viewBox=\"0 0 8 8\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"${rows_path(rows)}\"/></svg>"
 }
+
+/// The boxes of the logo, one after the other. It stands for everything that goes on.
+priv const STACK: str = "<svg class=\"icon\" viewBox=\"0 0 8 8\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"currentColor\"><path d=\"M0 5h3v3h-3z\"/><path d=\"M5 5h3v3h-3z\"/><path fill-opacity=\".5\" d=\"M2 1h4v3h-4z\"/></svg>"
+
+/// Seen only when what it says takes longer than a moment. The style decides that.
+priv fn loading(what: str) -> str { "<div class=\"loading\" role=\"status\">${icon("running")}$what</div>" }
 
 priv const LOGO: str = "<svg viewBox=\"0 0 12 12\" width=\"24\" height=\"24\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" fill=\"var(--accent)\"><path opacity=\".5\" d=\"M3 0h6v5h-6z\"/><path d=\"M0 7h5v5h-5zM7 7h5v5h-5z\"/></svg>"
 
@@ -51,7 +57,7 @@ pub fn page(s: Shell, body: str) -> str {
     let nav = ""
     for item in [("Pipelines", "/"), ("Runners", "/runners"), ("Settings", "/settings")] { nav.push("<a href=\"${item.1}\"${if s.here == item.0 { " aria-current=\"page\"" } else { "" }}>${item.0}</a>") }
     let bar = if s.name == "" { "" } else { "<header class=\"bar\"><a class=\"home\" href=\"/\">$LOGO<b>Buildyard</b></a><nav>$nav</nav><span class=\"me\">${e(s.name)}</span></header>" }
-    "<!doctype html><html lang=\"en\"${if s.theme == "" { "" } else { " data-theme=\"${s.theme}\"" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${e(s.title)} · Buildyard</title><link rel=\"icon\" href=\"/files/icon.svg\"><link rel=\"preload\" href=\"/files/head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"/files/style.css?v=${version()}\"><script type=\"module\" src=\"/files/start.js?v=${version()}\"></script></head><body>$bar<main${if s.live == "" { "" } else { " data-live=\"${e(s.live)}\"" }}>$body</main></body></html>"
+    "<!doctype html><html lang=\"en\"${if s.theme == "" { "" } else { " data-theme=\"${s.theme}\"" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${e(s.title)} · Buildyard</title><link rel=\"icon\" href=\"/files/icon.svg\"><link rel=\"preload\" href=\"/files/head.woff2\" as=\"font\" type=\"font/woff2\" crossorigin><link rel=\"stylesheet\" href=\"/files/style.css?v=${version()}\"><script type=\"module\" src=\"/files/start.js?v=${version()}\"></script></head><body>$bar<main${if s.live == "" { "" } else { " data-live=\"${e(s.live)}\"" }}>$body</main>${loading("Loading")}</body></html>"
 }
 
 /// A button that shows what it does while it works, in the same space.
@@ -252,7 +258,7 @@ pub fn build_page(s: Shell, csrf: str, p: Pipeline, b: Build, step: str, data: s
     let lines = std.num.min(chosen.log_lines, MOST_LINES)
     let from = std.num.max(if chosen.error_line > 0 { chosen.error_line - 60 } else { lines - 199 }, 1)
     let log = if chosen.log_lines == 0 { "<div class=\"empty\" data-job=\"${chosen.id}\"><p>${if chosen.state == "running" { "No output yet" } else if chosen.started_ms == 0 { "${e(sub(chosen, steps))}${if chosen.reason == "rejected" && chosen.note != "" { ": ${e(chosen.note)}" } else { "" }}" } else { "This step wrote nothing" }}</p></div>" }
-        else { "<div class=\"log\" tabindex=\"0\" role=\"region\" aria-label=\"Log of ${e(chosen.label)}\" data-job=\"${chosen.id}\" data-lines=\"$lines\" data-wrong=\"${chosen.error_line}\"><div class=\"space\" style=\"height:${lines * 24}px\"><div class=\"rows\" data-from=\"$from\" style=\"transform:translateY(${(from - 1) * 24}px)\">${rows(read_log(data, chosen.id, from, 200)?, chosen.error_line)}</div></div></div>" }
+        else { "<div class=\"log\" tabindex=\"0\" role=\"region\" aria-label=\"Log of ${e(chosen.label)}\" data-job=\"${chosen.id}\" data-lines=\"$lines\" data-wrong=\"${chosen.error_line}\"><div class=\"space\" style=\"height:${lines * 24}px\"><div class=\"rows\" data-from=\"$from\" style=\"transform:translateY(${(from - 1) * 24}px)\">${rows(read_log(data, chosen.id, from, 200)?, chosen.error_line)}</div></div></div>${loading("Loading lines")}" }
     let about: Vec<str> = []
     if chosen.environment != "" { about.push(chosen.environment.clone()) }
     if chosen.decided_by != "" { about.push("${if chosen.reason == "rejected" { "rejected" } else { "approved" }} by ${chosen.decided_by}") }
