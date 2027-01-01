@@ -19,6 +19,17 @@ Lock {
       caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
+      name: "bl.auth"
+      url: "https://github.com/anything-that-has-blood/bloodline.git"
+      version: "0.22.0"
+      ref: "refs/tags/v0.22.0"
+      commit: "620e34194360a774ef38716b5f7a647daefcedfc"
+      hash: "blake3:e633e970e6b0d014f50bd38d460c78de61a6502aa681da26bd20e586b6fd4a91"
+      path: "packages/auth"
+      deps: ["bl", "bl.db", "bl.orm", "http", "sql", "tls"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
       name: "bl.db"
       url: "https://github.com/anything-that-has-blood/bloodline.git"
       version: "0.22.0"
@@ -28,6 +39,27 @@ Lock {
       path: "packages/db"
       deps: ["sql"]
       caps: [.Clock, .Net, .Scheduler]
+    }
+    LockedDep {
+      name: "bl.mcp"
+      url: "https://github.com/anything-that-has-blood/bloodline.git"
+      version: "0.22.0"
+      ref: "refs/tags/v0.22.0"
+      commit: "620e34194360a774ef38716b5f7a647daefcedfc"
+      hash: "blake3:8a09fa113c58929e65c84b8aae9fb1912d61450a7cc9dcbb2964da322512bf7b"
+      path: "packages/mcp"
+      deps: ["bl", "jsonrpc", "mcp"]
+      caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "bl.orm"
+      url: "https://github.com/anything-that-has-blood/bloodline.git"
+      version: "0.22.0"
+      commit: "620e34194360a774ef38716b5f7a647daefcedfc"
+      hash: "blake3:da4f7009cb5fecf16fc36e897c1a2e3c962ca4b12bf5fc9de637cb4632abd857"
+      path: "packages/orm"
+      deps: ["sql"]
+      caps: [.Clock]
     }
     LockedDep {
       name: "bl.server"
@@ -50,6 +82,17 @@ Lock {
       caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
+      name: "config"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:60b627a3ed6d37c12329e9eb8a8f281cbe458cfc6757cd43daedfffacdb9870c"
+      path: "pkg/config"
+      deps: ["toml"]
+      caps: [.Env, .Fs]
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -67,6 +110,25 @@ Lock {
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:cb9229022785377d66051cea96c768061b726522b2edb8c54377a18d655b85aa"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "mcp"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:d6171105c9f840e65074680398f3bc3c23e3b128de9a33ffdaa9d7c4ae728242"
+      path: "pkg/mcp"
+      deps: ["jsonrpc"]
     }
     LockedDep {
       name: "md"
@@ -127,6 +189,14 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "toml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8b3f303c8b4fbc3ea24d7c42f94b2920a6966a402181104258ab8a4759dbf10f"
+      path: "pkg/toml"
     }
     LockedDep {
       name: "yaml"

@@ -58,6 +58,8 @@ sudo systemctl reload caddy
 sudo -u buildyard buildyard user add ada --data /var/lib/buildyard    # prints the password of the first admin
 ```
 
+Instead of passwords, people can log in [with Google or GitHub](CONFIGURATION.md#login). Put the settings into `/etc/buildyard/server.env`, which only root can read, and add `EnvironmentFile=/etc/buildyard/server.env` to the service.
+
 ## The runner
 
 Make a token on the page Runners and write it to `/etc/buildyard/runner.env`, which only root can read:

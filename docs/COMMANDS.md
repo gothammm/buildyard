@@ -13,6 +13,7 @@
 | [`buildyard user add`](#buildyard-user-add) | Adds a person, or gives them another password |
 | [`buildyard backup`](#buildyard-backup) | Writes the database and the logs to one file |
 | [`buildyard restore`](#buildyard-restore) | Makes the folder of a server from a backup |
+| [`buildyard settings`](#buildyard-settings) | Shows every setting and where it comes from |
 
 ## On your project
 
@@ -52,6 +53,8 @@ Deletes the caches of this project on this machine. Caches of a server stay.
 
 ## Server and runners
 
+All of these commands also take their options from the environment or from a `.env` file. [Configuration](CONFIGURATION.md) has every name. `--env-file FILE` reads another file.
+
 ### buildyard local
 
 A server and two runners on this computer. It is `serve` with `--runners 2`, and a repository can also be a folder. The first start prints the password of the user `admin`.
@@ -68,7 +71,7 @@ A server and two runners on this computer. It is `serve` with `--runners 2`, and
 | `--allow-host` | Allows steps with `sandbox: host` on those runners |
 | `--block-lan` | Steps on those runners cannot reach private addresses. Adds rules to the firewall |
 
-The options of `local` are the same. Secrets are encrypted with the file `key` in the data folder, or with `BUILDYARD_KEY`, which is 64 hex digits.
+The options of `local` are the same. Login with Google and GitHub, the key for secrets and results on GitHub are [settings](CONFIGURATION.md) without an option.
 
 ### buildyard runner
 
@@ -116,3 +119,7 @@ Makes the folder of a server from a backup. It replaces nothing: it stops if the
 |---|---|
 | `--data FOLDER` | The folder of the server |
 | `--key FILE` | Your copy of the file `key`. Not needed if the key is in the folder or in `BUILDYARD_KEY` |
+
+### buildyard settings
+
+Prints every setting, its value, and whether it comes from the environment or a file. Of a secret it only says that it is set. Use it when a server does not do what you expect.

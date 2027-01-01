@@ -1,0 +1,212 @@
+/// Logins with a provider, API tokens, the tools for agents and results on commits.
+namespace yard.web
+
+priv fn rules() -> Access fails { BadAccess } { access("http://localhost:8190", ("gid", "gsecret"), ("hid", "hsecret"), "boss@example.com", "ada@other.org, @example.com", "member", true)? }
+
+priv fn who(provider: str, subject: str, email: str) -> bl.auth.Person { bl.auth.Person { provider: provider.clone(), subject: subject.clone(), name: "", email: email.clone(), picture: "" } }
+
+priv fn is_in(e: Entry) -> bool { e is .In { .. } }
+
+test "settings for the login that cannot work are named" {
+    let none = ("", "")
+    let some = ("id", "secret")
+    let here = "https://ci.example.com"
+    assert (try access(here, none, none, "", "", "", true)) is .Ok(_)
+    assert (try access(here, ("id", ""), none, "a@b.co", "", "", true)) is .Err(_)
+    // Nobody is named, so everybody with a Google account would be a guess.
+    assert (try access(here, some, none, "", "", "", true)) is .Err(_)
+    assert (try access(here, some, none, "", "@gmail.com", "", true)) is .Err(_)
+    assert (try access(here, some, none, "@example.com", "", "", true)) is .Err(_)
+    assert (try access(here, some, none, "", "example.com", "", true)) is .Err(_)
+    assert (try access(here, some, none, "", "@example.com", "root", true)) is .Err(_)
+    assert (try access("http://ci.example.com", some, none, "", "@example.com", "", true)) is .Err(_)
+    assert (try access(here, none, none, "", "", "", false)) is .Err(_)
+    assert (try access(here, some, none, "", "Ada@Gmail.com @example.com", "", false)) is .Ok(_)
+}
+
+test "only people on the list get an account, and a removed one does not come back" {
+    provide { World } {
+        let _ = ready()?
+        let a = rules()?
+        assert is_in(enter(who("google", "1", "Boss@Example.com"), a)?) && is_in(enter(who("github", "2", "ada@other.org"), a)?)
+        assert [m.name.clone() for m in members()?] == ["ada", "boss"] && [m.role.clone() for m in members()?] == ["member", "admin"]
+        for bad in ["eve@other.org", "eve@notexample.com", "eve@example.com.evil.org", "@", ""] { assert !is_in(enter(who("google", "9$bad", bad), a)?) }
+        // The same address somewhere else is not the same person for sure.
+        assert !is_in(enter(who("github", "3", "boss@example.com"), a)?)
+        // The same name before the @ gets a number, and the same person the same account.
+        assert is_in(enter(who("google", "4", "ada@example.com"), a)?) && is_in(enter(who("google", "4", "ada@example.com"), a)?)
+        assert members()?.len() == 3 && members()?[1].name == "ada-2"
+        // An account without a password has none that works.
+        assert (try log_in("ada", "", "")) is .Err(.Unauthorized)
+        remove_person(members()?[0].id, "boss", "page")?
+        assert !is_in(enter(who("github", "2", "ada@other.org"), a)?) && !is_in(enter(who("google", "5", "ada@other.org"), a)?)
+        let gone = [i.id for i in identities()? if i.user_id == 0]
+        assert gone.len() == 1
+        let_in(gone[0], "boss")?
+        assert is_in(enter(who("github", "2", "ada@other.org"), a)?)
+    }
+}
+
+priv const COURIER: str = "courier-secret"
+
+priv fn set(r: bl.Resp) -> str { let out = ""; for h in r.headers { if h.0 == "set-cookie" { out.push("${h.1.split(";")[0]}; ") } }; out }
+
+priv fn as_courier(path: str, body: str, key: str) -> bl.Resp needs { bl.Web } { bl.Web.respond(bl.Req.post(path, body.clone()).with_header("host", HOST).with_header("content-type", "application/json").with_header("authorization", "Bearer $key")) }
+
+priv fn visit(path: str, cookies: str) -> bl.Resp needs { bl.Web } { bl.Web.respond(bl.Req.get(path).with_header("host", HOST).with_header("cookie", cookies)) }
+
+test "a login goes to the provider and back, for the browser that began it" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING, access: rules()?, courier: COURIER }) } {
+        let _ = ready()?
+        assert get("/login", "").body.contains("Log in with Google")
+        let go = post("/login/google", "back=%2Frunners", "")
+        let trip = set(go)
+        assert go.status == 200 && go.body.contains("https://accounts.google.com/o/oauth2/v2/auth?client_id=gid") && !go.body.contains("gsecret") && trip.contains("buildyard-trip=")
+        assert post("/login/nobody", "back=%2F", "").status == 404
+        // Another browser has nothing to come back with.
+        assert visit("/login/google/back?state=x&code=y", "").status == 403
+        assert visit("/login/github/back?state=x&code=y", trip).status == 403
+        // Nobody else gets errands or can answer them.
+        assert as_courier("/api/courier/next", "", "wrong").status == 401 && as_courier("/api/courier/done", "{\"id\":\"x\"}", "").status == 401
+        let waits = as_courier("/api/courier/next", "", COURIER)
+        assert visit("/login/google/back?state=x&code=y", trip).body.contains("Logging in") && visit("/login/google/wait", trip).body.contains("Logging in")
+        let .Piece { text, .. } = bl.Later.collect(waits.later) else { fail bl.Fail.NotFound }
+        let errand = std.json.decode<Errand>(text)?
+        assert errand.code == "y" && errand.state == "x" && errand.login.is_some()
+        assert as_courier("/api/courier/done", std.json.encode(Done { id: errand.id.clone(), who: .Some(who("google", "1", "boss@example.com")) }), COURIER).status == 204
+        let end = visit("/login/google/wait", trip)
+        assert end.status == 303 && end.header("location") == .Some("/runners")
+        assert visit("/people", set(end)).status == 200
+        // The answer is good for one time.
+        assert visit("/login/google/wait", trip).status == 403
+    }
+}
+
+test "without a courier nobody can be one" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        assert as_courier("/api/courier/next", "", "").status == 401
+        assert post("/login/google", "back=%2F", "").status == 404
+    }
+}
+
+test "with the password login off, no password gets in" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING, access: Access { password: false, ..rules()? } }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "ada", "command")?
+        assert post("/login", "name=ada&password=${KEY.replace(" ", "+")}", "").status == 404 && !get("/login", "").body.contains("type=\"password\"")
+    }
+}
+
+priv fn api(method: str, path: str, body: str, key: str) -> bl.Resp needs { bl.Web } {
+    let r = if method == "GET" { bl.Req.get(path) } else { bl.Req.post(path, body.clone()) }
+    bl.Web.respond(r.with_header("host", HOST).with_header("content-type", "application/json").with_header("authorization", "Bearer $key"))
+}
+
+priv fn user(name: str) -> User needs { sql.Db, bl.Log } fails { bl.Fail } { one_of<User>("SELECT id, name, password, role FROM users WHERE name = ?", [sql.text(name)])? }
+
+priv const BASE: str = "/api/pipelines/blood-rush/builds"
+
+test "a token can do what it was made for and what its person may" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "ada", "command", "admin")?
+        set_account("vic", KEY, "ada", "command", "viewer")?
+        let reads = add_api_token(user("ada")?, "reads", false, 30)?
+        let builds_ = add_api_token(user("ada")?, "builds", true, 30)?
+        assert (try add_api_token(user("vic")?, "x", true, 30)) is .Err(_)
+        assert api("GET", "/api/pipelines", "", reads).body.contains("blood-rush") && api("GET", "/api/runners", "", reads).status == 200
+        assert api("POST", BASE, "{}", reads).status == 403
+        let sha = std.text.repeat("a", 40)
+        assert api("POST", BASE, "{\"commit\":\"$sha\"}", builds_).status == 201
+        // The same again is the same build.
+        let again = api("POST", BASE, "{\"commit\":\"$sha\"}", builds_)
+        assert again.status == 200 && again.body.contains("\"already_there\":true")
+        assert api("GET", "$BASE/1", "", reads).body.contains("\"finished\":false") && api("GET", "$BASE/2", "", reads).status == 404
+        assert api("POST", "$BASE/1/cancel", "{}", reads).status == 403 && api("POST", "$BASE/1/cancel", "{}", builds_).status == 202
+        // A token opens no page, is no runner, and does not see the audit trail. A session starts nothing through the API.
+        let session = log_in("ada", KEY, "")?
+        assert api("GET", "/", "", builds_).status == 303 && api("GET", "/api/audit", "", builds_).status == 401 && api("POST", "/api/runner/claim", "{}", builds_).status == 401
+        assert post(BASE, "{}", session).status == 401 && post("/mcp", "{}", session).status == 401
+        assert post("/p/blood-rush/1/decide", "decision=approve", builds_).status == 303
+        assert notes(Chosen { group: "build" }, "", 1)?.rows[0].via == "api"
+        // Somebody who becomes a viewer has a token of a viewer.
+        set_account("bob", KEY, "ada", "command", "member")?
+        let bob = add_api_token(user("bob")?, "b", true, 1)?
+        set_role(user("bob")?.id, "viewer", "ada", "page")?
+        assert api("POST", BASE, "{}", bob).status == 403 && api("GET", BASE, "", bob).status == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_001 })
+        assert api("GET", BASE, "", bob).status == 401 && api("GET", BASE, "", reads).status == 200
+        remove_person(user("bob")?.id, "ada", "page")?
+        set_account("ada", KEY, "eve", "command")?
+        assert api("GET", BASE, "", reads).status == 401
+    }
+}
+
+test "a token starts ten builds an hour" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let _ = ready()?
+        set_account("ada", KEY, "ada", "command", "admin")?
+        let key = add_api_token(user("ada")?, "builds", true, 30)?
+        for i in 0..10 { assert api("POST", BASE, "{\"branch\":\"b$i\"}", key).status == 201 }
+        assert api("POST", BASE, "{\"branch\":\"more\"}", key).status == 429
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3_601_000_000_000 })
+        assert api("POST", BASE, "{\"branch\":\"more\"}", key).status == 201
+    }
+}
+
+priv fn tool(name: str, input: str, key: str) -> str needs { bl.Web } { api("POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$input}}", key).body }
+
+test "an agent finds out why a build failed, and can never approve" {
+    provide { World, App(Options { data: "/d", url: "http://localhost:8190", local: false, key: SEALING }) } {
+        let (p, t) = ready()?
+        set_account("ada", KEY, "ada", "command", "admin")?
+        let reads = add_api_token(user("ada")?, "reads", false, 30)?
+        let builds_ = add_api_token(user("ada")?, "builds", true, 30)?
+        let b = planned_build(p, t)?
+        let one = got(claim(t, ask("b"), SEALING)?)?
+        finish(got(job(one.job)?)?, yard.core.Finished { result: "failed", code: "exit", happened: "Exit status 2.", advice: "Correct it." })?
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+        let all = api("POST", "/mcp", list, builds_).body
+        assert all.contains("get_failure") && all.contains("start_build") && !all.contains("approve_") && !api("POST", "/mcp", list, reads).body.contains("start_build")
+        let said = tool("get_failure", "{\"pipeline\":\"blood-rush\",\"build\":${b.number}}", reads)
+        assert said.contains("Exit status 2.") && said.contains("Correct it.") && said.contains("pipeline.yml:")
+        assert tool("get_build", "{\"pipeline\":\"blood-rush\",\"build\":99}", reads).contains("\"isError\":true")
+        // A tool that the list does not have is refused as well when it is called.
+        assert !tool("start_build", "{\"pipeline\":\"blood-rush\"}", reads).contains("already_there") && builds(p.id, "", 9)?.rows.len() == 1
+        assert tool("start_build", "{\"pipeline\":\"blood-rush\"}", builds_).contains("already_there")
+        assert notes(Chosen { group: "build" }, "", 1)?.rows[0].via == "agent"
+        assert tool("validate_pipeline", "{\"text\":\"steps: 3\"}", reads).contains("valid\\\":false")
+        assert api("POST", "/mcp", list, "").status == 401 && api("POST", "/mcp", list, "yard_api_x").status == 401
+    }
+}
+
+test "GitHub hears of a build once for each state, and not of other repositories" {
+    provide { World } {
+        let (p, t) = ready()?
+        let o = Options { data: "/d", url: "https://ci.example.com", local: false, key: SEALING, courier: COURIER, reports: true }
+        let _ = planned_build(p, t)?
+        assert next_report(o)?.is_none()
+        let _ = change("UPDATE builds SET report_ms = 0", [])?
+        let _ = change("UPDATE pipelines SET repo = 'https://github.com/ada/shop.git'", [])?
+        let one = got(next_report(o)?)?
+        assert one.path == "/repos/ada/shop/statuses/${std.text.repeat("1", 40)}" && one.body.contains("pending") && one.body.contains("https://ci.example.com/p/blood-rush/1")
+        // It is on its way, and comes again if nobody says how it went.
+        assert next_report(o)?.is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 61_000_000_000 })
+        let again = got(next_report(o)?)?
+        reported(again.id[6..].clone(), 201)?
+        assert next_report(o)?.is_none()
+        cancel(got(build(p.id, 1)?)?, "ada")?
+        let end = got(next_report(o)?)?
+        assert end.body.contains("canceled")
+        reported(end.id[6..].clone(), 404)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 61_000_000_000 })
+        assert next_report(o)?.is_none()
+    }
+}
+
+test "only real repositories on GitHub count" {
+    assert github_repo("https://github.com/ada/shop") == "ada/shop" && github_repo("https://github.com/ada/shop.git/") == "ada/shop" && github_repo("git@github.com:ada/shop.git") == "ada/shop"
+    for bad in ["https://github.com.evil.org/ada/shop", "https://github.com/ada", "https://github.com/ada/shop/x", "https://github.com/ada/..", "https://github.com/ada/sh?op", "/home/ada/shop", "https://gitlab.com/ada/shop"] { assert github_repo(bad) == "" }
+}

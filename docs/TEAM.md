@@ -29,6 +29,8 @@ The settings of a pipeline show the address and the secret of its webhook. At Gi
 
 Each push to a branch starts a build. Tags and forks start none. **Make a new secret** replaces the secret at once, so pushes are refused until the repository has the new one too.
 
+To show the result of each build on its commit and pull request, [give the server a token for GitHub](CONFIGURATION.md#results-on-github).
+
 ## Deploy to an environment
 
 An environment is a place to deploy to, such as `production`. It has the variables and secrets, the branches that can deploy, and the rule whether a person must approve.
@@ -55,7 +57,7 @@ Only a person in the browser can approve. Tokens and programs cannot. If anythin
 | Maintainer | Also approve deployments, add and change pipelines, and manage environments and secrets |
 | Admin | Also delete pipelines, manage people and runner tokens, and see the audit trail |
 
-Admins add people on the page **People**. Buildyard makes the password and shows it once. A change of the role counts at once, and a person who is removed is logged out at once. One admin always stays.
+Admins add people on the page **People**. Buildyard makes the password and shows it once. People can also log in [with Google or GitHub](CONFIGURATION.md#login): who is on the list gets an account with the first login. A change of the role counts at once, and a person who is removed is logged out at once and loses their API tokens. One admin always stays.
 
 ## Add a runner
 

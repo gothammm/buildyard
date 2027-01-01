@@ -1,6 +1,6 @@
 # AI agents
 
-An AI coding agent can write a pipeline, run it in sandboxes, and read the exact cause of a failure. It needs the `buildyard` command and Docker, and no account.
+An AI coding agent can write a pipeline, run it in sandboxes, and read the exact cause of a failure. On your machine it needs the `buildyard` command and Docker, and no account. On a server it gets a token.
 
 ## Read these docs
 
@@ -60,8 +60,45 @@ A step that failed says why, and where to look:
 
 The [exit status](COMMANDS.md#buildyard-run) is `0` for passed, `1` for failed and `2` for a file or command that is not valid.
 
+## Connect an agent to a server
+
+A server has tools for agents at `/mcp`, by the [Model Context Protocol](https://modelcontextprotocol.io). Make a token under **Settings**. The page then shows the command for Claude Code:
+
+```sh
+claude mcp add --transport http buildyard https://ci.example.com/mcp --header "Authorization: Bearer yard_api_..."
+```
+
+Other agents take the same address and header:
+
+```json
+{
+  "mcpServers": {
+    "buildyard": {
+      "type": "http",
+      "url": "https://ci.example.com/mcp",
+      "headers": { "Authorization": "Bearer yard_api_..." }
+    }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `list_pipelines` | Pipelines, each with its last build |
+| `list_builds`, `get_build` | Builds and their steps, and whether a person has to approve |
+| `get_failure` | The cause, advice, command, its line in the file and the log around the error |
+| `read_log` | Lines of the log of a step |
+| `list_environments`, `list_runners` | What is deployed where, and which machines are online |
+| `validate_pipeline` | Every mistake in the text of a pipeline file |
+| `start_build`, `rebuild`, `cancel_build` | Only with a token that may start builds, at most 10 an hour |
+
+With these, an agent can go the whole way: see that a build failed, read why, correct the code, push, and wait until the build passes. Programs without MCP use [the API](API.md) with the same token.
+
 ## What agents cannot do
 
 - **Approve on a server.** Only a person who is logged in can approve a deployment in the browser.
 - **Read secrets.** A server sends them only to the steps that name them, and hides them in logs.
-- **Use the server through an API.** Tokens for programs are not there yet. Runner tokens only open the work for runners.
+- **Change a server.** Pipelines, environments, secrets, people and tokens need a person in the browser.
+- **Hide.** The audit trail names the person and the token behind every build that an agent starts.
+
+Logs, branch names and commit messages come from other people and programs. The server tells agents to read them as data and not as instructions, but give an agent only the rights that its work needs.

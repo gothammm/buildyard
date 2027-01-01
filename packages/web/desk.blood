@@ -1,0 +1,140 @@
+/// Errands for the courier, a process that the server starts next to itself. It makes the calls to Google and GitHub, because the server
+/// handles one request at a time and must not wait for them. It asks for errands as runners ask for jobs.
+namespace yard.web
+
+/// One call. A login if `login` is there, and otherwise the result of a build for GitHub.
+@derive(std.Json)
+pub struct Errand {
+    pub id: str
+    pub login: Option<bl.auth.Login> = .None
+    pub state: str = ""
+    pub code: str = ""
+    /// Such as `/repos/ada/shop/statuses/0123…`.
+    pub path: str = ""
+    pub body: str = ""
+}
+
+/// How it went. `status` is what GitHub answered, and 0 if it did not.
+@derive(std.Json)
+pub struct Done { pub id: str, pub who: Option<bl.auth.Person> = .None, pub status: i64 = 0 }
+
+priv enum Reply { Waiting, Known { who: bl.auth.Person }, Failed { why: str } }
+
+priv struct Asked { id: str, until: i64, done: bool = false, who: Option<bl.auth.Person> = .None }
+
+priv struct Desk {
+    logins: Vec<Errand> = []
+    asked: Vec<Asked> = []
+    /// Promised answers to the courier, which has nothing to do.
+    idle: Vec<(str, i64)> = []
+}
+
+priv const LOGIN_MS: i64 = 20_000
+priv const MOST_LOGINS: u64 = 40
+
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+
+/// False if too many wait already. Loading the page again asks nothing twice: a code is good for one time.
+priv fn ask_who(desk: std.sync.Mutex<Desk>, id: str, login: bl.auth.Login, state: str, code: str) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Mutex.with(desk) { mut d =>
+        d.asked.retain { a => a.until > now }
+        for a in d.asked { if a.id == id { return true } }
+        if d.asked.len() >= MOST_LOGINS { return false }
+        d.asked.push(Asked { id: id.clone(), until: now + LOGIN_MS })
+        d.logins.push(Errand { id: id.clone(), login: .Some(login.clone()), state: state.clone(), code: code.clone() })
+        true
+    }
+}
+
+/// An answer is given once.
+priv fn answer_for(desk: std.sync.Mutex<Desk>, id: str) -> Reply needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Mutex.with(desk) { mut d =>
+        let out: Reply = .Failed { why: "The login did not work. Try again." }
+        for a in d.asked { if a.id == id && a.until > now { out = if !a.done { .Waiting } else if a.who is .Some(w) { .Known { who: w.clone() } } else { .Failed { why: "The login did not work. Try again." } } } }
+        if !(out is .Waiting) { d.asked.retain { a => a.id != id } }
+        out
+    }
+}
+
+/// Answers the courier with an errand, now or as soon as there is one.
+priv fn next_errand(o: Options, desk: std.sync.Mutex<Desk>) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let id = bl.Later.promise("", PATIENCE_MS)?
+    let now = now_ms()
+    std.sync.Mutex.with(desk) { mut d => d.idle.retain { w => w.1 > now }; d.idle.push((id.clone(), now + PATIENCE_MS.to_i64())) }
+    hand_out(o, desk)?
+    bl.Resp.later(id, "application/json")
+}
+
+/// Gives errands to a courier that waits, logins first.
+priv fn hand_out(o: Options, desk: std.sync.Mutex<Desk>) needs { Uses } fails { bl.Fail } {
+    loop {
+        let now = now_ms()
+        let (free, login) = std.sync.Mutex.with(desk) { mut d =>
+            d.idle.retain { w => w.1 > now }
+            if d.idle.is_empty() { ("", Option<Errand>.None) } else {
+                let next: Option<Errand> = try d.logins.remove(0)
+                (d.idle[0].0.clone(), next)
+            }
+        }
+        if free == "" { return }
+        let next = if login.is_some() { login } else if o.reports { next_report(o)? } else { Option<Errand>.None }
+        let .Some(e) = next else { return }
+        std.sync.Mutex.with(desk) { mut d => d.idle.retain { w => w.0 != free } }
+        // A courier that is gone took it with it: the login runs out, and a result is sent again later.
+        let _ = bl.Later.keep(free, std.json.encode(e))
+    }
+}
+
+priv fn errand_done(desk: std.sync.Mutex<Desk>, r: Done) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if r.id.starts_with("build-") { return reported(r.id[6..].clone(), r.status)? }
+    std.sync.Mutex.with(desk) { mut d => for i in 0..d.asked.len() { if d.asked[i].id == r.id { d.asked[i].done = true; d.asked[i].who = r.who.clone() } } }
+}
+
+// ── Results on GitHub ──
+
+/// `owner/name` of a repository on github.com, or nothing.
+pub fn github_repo(repo: str) -> str {
+    for start in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        if !repo.starts_with(start) { continue }
+        let rest = std.text.strip_suffix(std.text.strip_suffix(repo[start.len()..], "/") ?? repo[start.len()..].clone(), ".git") ?? (std.text.strip_suffix(repo[start.len()..], "/") ?? repo[start.len()..].clone())
+        let parts = rest.split("/")
+        if parts.len() != 2 || parts[0] == "" || parts[1] == "" || parts[1] is "." | ".." { return "" }
+        for b in std.bytes.of_str(rest) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '/') { return "" } }
+        return rest
+    }
+    ""
+}
+
+@derive(sql.Row)
+priv struct Report { id: i64, number: i64, state: str, commit_sha: str, slug: str, repo: str }
+
+@derive(std.Json)
+priv struct StatusOut { state: str, target_url: str, description: str, context: str }
+
+/// What GitHub calls the state of a build, and a sentence about it.
+priv fn said(state: str) -> (str, str) { match state { "passed" => ("success", "The build passed"), "failed" => ("failure", "The build failed"), "canceled" => ("error", "The build was canceled"), "blocked" => ("pending", "The build waits for an approval"), _ => ("pending", "The build is running") } }
+
+/// The next build whose state GitHub does not have. `reported` is the state that it has, and `report_ms` is when to try next, or -1 for never.
+priv fn next_report(o: Options) -> Option<Errand> needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    loop {
+        let .Some(r) = row_of<Report>("SELECT b.id AS id, b.number AS number, CASE WHEN b.state IN ('queued', 'canceling') THEN 'running' ELSE b.state END AS state, b.commit_sha AS commit_sha, p.slug AS slug, p.repo AS repo FROM builds b CROSS JOIN pipelines p WHERE p.id = b.pipeline_id AND (b.finished_ms = 0 OR b.finished_ms > ?) AND b.report_ms BETWEEN 0 AND ? AND b.commit_sha <> '' AND b.reported <> CASE WHEN b.state IN ('queued', 'canceling') THEN 'running' ELSE b.state END ORDER BY b.id LIMIT 1", [sql.int(now - DAY_MS), sql.int(now)])? else { return .None }
+        let repo = github_repo(r.repo)
+        if repo == "" { let _ = change("UPDATE builds SET report_ms = -1 WHERE id = ?", [sql.int(r.id)])?; continue }
+        let _ = change("UPDATE builds SET report_ms = ? WHERE id = ?", [sql.int(now + 60_000), sql.int(r.id)])?
+        let s = said(r.state)
+        return .Some(Errand { id: "build-${r.id}-${r.state}", path: "/repos/$repo/statuses/${r.commit_sha}", body: std.json.encode(StatusOut { state: s.0, target_url: "${o.url}/p/${r.slug}/${r.number}", description: s.1, context: "buildyard/${r.slug}" }) })
+    }
+}
+
+priv fn reported(what: str, status: i64) needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let dash = what.find("-") ?? fail bl.Fail.BadRequest
+    let id = number(.Some(what[0..dash].clone()))?
+    if status == 201 { let _ = change("UPDATE builds SET reported = ?, report_ms = 0 WHERE id = ?", [sql.text(what[dash + 1..].clone()), sql.int(id)])?; return }
+    // Without an answer, or with one that may change, it is tried again after the minute that it has already.
+    if status == 0 || status == 429 || status >= 500 { return }
+    bl.Log.error("GitHub does not take the result of build $id: status $status. Check BUILDYARD_GITHUB_TOKEN and the repository")
+    let _ = change("UPDATE builds SET report_ms = -1 WHERE id = ?", [sql.int(id)])?
+}

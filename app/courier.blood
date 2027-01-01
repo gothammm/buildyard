@@ -1,0 +1,54 @@
+/// The courier: a process next to the server that talks to Google and GitHub for it. It gets its errands from the server and knows nothing else.
+namespace buildyard
+
+/// How many errands at the same time. Somebody who sends nonsense codes must not hold up every login.
+priv const LANES: u64 = 4
+
+/// The server starts it with a secret that only the two know, and the settings of the providers.
+priv fn courier(s: Settings) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let link = yard.runner.Link { server: s.get("BUILDYARD_SERVER"), token: s.get("BUILDYARD_TOKEN") }
+    let setup = access_of(s, s.get("BUILDYARD_URL"))?.with
+    let token = s.get("BUILDYARD_GITHUB_TOKEN")
+    provide { bl.Log.Stderr, tls.Unaudited, http.DnsLookup, bl.auth.Providers.Live(LANES) } {
+        std.tasks.parallel_for(LANES) { _ => lane(link, setup, token) }
+    }
+    0
+}
+
+/// Ends when the server is gone or knows another courier.
+priv fn lane(link: yard.runner.Link, setup: Option<bl.auth.Config>, token: str) needs { bl.auth.Providers, bl.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.tasks.Tasks } {
+    provide { http.Client.Reactor(yard.runner.connections(link)) } {
+        let silent: u64 = 0
+        while silent < 20 {
+            match yard.runner.errand(link) {
+                .Some(text) => {
+                    silent = 0
+                    if text == "" { continue }
+                    let e = std.json.decode<yard.web.Errand>(text) catch { _ => continue }
+                    yard.runner.errand_done(link, std.json.encode(run_errand(e, setup, token)))
+                }
+                .None => { silent += 1; std.sys.Clock.sleep(std.time.seconds(1)) }
+            }
+        }
+    }
+}
+
+/// Never fails: whoever waits wants to hear something.
+priv fn run_errand(e: yard.web.Errand, setup: Option<bl.auth.Config>, token: str) -> yard.web.Done needs { bl.auth.Providers, bl.Log, std.sys.Clock } {
+    let out = yard.web.Done { id: e.id.clone() }
+    if e.login is .Some(login) {
+        if setup is .Some(c) { match try bl.auth.identify(c, login, e.state, e.code) { .Ok(p) => out.who = .Some(p.clone()), .Err(_) => {} } }
+        return out
+    }
+    let sent: Option<http.ClientResponse> = try {
+        let req = http.ClientRequest.post("https://api.github.com${e.path}").with_json_body(e.body).with_bearer(token)?.with_header("user-agent", "buildyard")?.with_header("accept", "application/vnd.github+json")?
+        bl.auth.Providers.send(req)?
+    }
+    if sent is .Some(r) { out.status = r.status.to_i64() }
+    out
+}
+
+/// Who can log in, from the settings.
+priv fn access_of(s: Settings, url: str) -> yard.web.Access fails { Stop } {
+    yard.web.access(url, (s.get("BUILDYARD_GOOGLE_CLIENT_ID"), s.get("BUILDYARD_GOOGLE_CLIENT_SECRET")), (s.get("BUILDYARD_GITHUB_CLIENT_ID"), s.get("BUILDYARD_GITHUB_CLIENT_SECRET")), s.get("BUILDYARD_ADMINS"), s.get("BUILDYARD_ALLOWED_EMAILS"), s.get("BUILDYARD_NEW_ROLE"), s.on("BUILDYARD_PASSWORD_LOGIN", true)) catch { x => fail Stop { code: 2, text: x.text.clone() } }
+}

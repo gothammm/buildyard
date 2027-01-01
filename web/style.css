@@ -61,7 +61,7 @@ textarea, select { width: 100%; padding: 6px 12px; border: 2px solid var(--edge)
 .start { display: flex; align-items: end; gap: 16px } .start label { width: 320px }
 .bad { color: var(--bad); font-weight: 600 }
 details > .form { padding-top: 8px } details summary { padding: 16px 24px; font: 20px/24px Head, sans-serif; cursor: pointer }
-.login { width: min(400px, 100%); margin: 10vh auto 0; padding: 32px } .login form { display: grid; gap: 16px; margin-top: 24px }
+.login { width: min(400px, 100%); margin: 10vh auto 0; padding: 32px } .login form { display: grid; gap: 16px; margin-top: 24px } .login .others { display: grid; gap: 12px } .login .others form { margin-top: 16px } .login .loading { margin-top: 24px }
 .scroll { overflow-x: auto; scrollbar-width: thin } .pipes { position: relative } .pipes > svg { position: absolute; inset: 0 }
 .pipes .open { stroke: var(--edge); stroke-dasharray: 8 4 } .pipes .done { stroke: var(--ok) }
 .card { position: absolute; display: flex; flex-direction: column; justify-content: center; gap: 4px; width: 250px; height: 72px; padding: 0 16px; border: 2px solid var(--line); background: var(--surface); clip-path: var(--notch) }

@@ -1,0 +1,189 @@
+/// Login with Google and GitHub. People who are allowed get an account with their first login.
+namespace yard.web
+
+/// Who can log in, and how.
+pub struct Access {
+    /// Google and GitHub, if they are set up.
+    pub with: Option<bl.auth.Config> = .None
+    /// Addresses such as `ada@example.com`, and `@example.com` for all of a domain.
+    pub allowed: Vec<str> = []
+    /// Addresses of people whose new account is one of an admin.
+    pub admins: Vec<str> = []
+    /// The role of other new accounts.
+    pub role: str = "viewer"
+    /// Whether a name and a password work too.
+    pub password: bool = true
+}
+
+/// What somebody wrote that cannot work.
+pub struct BadAccess { pub text: str }
+
+/// Everybody can get an address there, so the whole domain would be no limit.
+priv const PUBLIC_MAIL: [str; 12] = ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "users.noreply.github.com"]
+
+/// Takes the settings as they are written, and names the one that is wrong.
+pub fn access(url: str, google: (str, str), github: (str, str), admins: str, allowed: str, role: str, password: bool) -> Access fails { BadAccess } {
+    let with: Vec<bl.auth.Provider> = []
+    for p in [("GOOGLE", google.clone()), ("GITHUB", github.clone())] {
+        let (id, secret) = p.1
+        if id == "" && secret == "" { continue }
+        if id == "" || secret == "" { fail BadAccess { text: "BUILDYARD_${p.0}_CLIENT_ID and BUILDYARD_${p.0}_CLIENT_SECRET need each other" } }
+        with.push(if p.0 == "GOOGLE" { bl.auth.google(id, std.Redacted.new(secret.clone())) } else { bl.auth.github(id, std.Redacted.new(secret.clone())) })
+    }
+    let a = Access { allowed: addresses(allowed, "BUILDYARD_ALLOWED_EMAILS", true)?, admins: addresses(admins, "BUILDYARD_ADMINS", false)?, role: if role == "" { "viewer" } else { role.clone() }, password }
+    if !is_role(a.role) { fail BadAccess { text: "BUILDYARD_NEW_ROLE must be viewer, member, maintainer or admin" } }
+    if with.is_empty() {
+        if !password { fail BadAccess { text: "nobody could log in: BUILDYARD_PASSWORD_LOGIN is false, and neither Google nor GitHub is set up" } }
+        return a
+    }
+    if a.allowed.is_empty() && a.admins.is_empty() { fail BadAccess { text: "say who may log in with Google or GitHub: BUILDYARD_ADMINS and BUILDYARD_ALLOWED_EMAILS are empty" } }
+    a.with = .Some(bl.auth.config(url, with) catch { _ => fail BadAccess { text: "login with Google or GitHub needs BUILDYARD_URL like https://ci.example.com, or http://localhost:8190 on this computer" } })
+    a
+}
+
+priv fn is_public_mail(host: str) -> bool { for m in PUBLIC_MAIL { if m == host { return true } }; false }
+
+priv fn addresses(text: str, name: str, domains: bool) -> Vec<str> fails { BadAccess } {
+    let out: Vec<str> = []
+    for a in text.replace(",", " ").split(" ") {
+        if a == "" { continue }
+        let at = a.find("@") ?? fail BadAccess { text: "$name must have addresses like ada@example.com${if domains { " or @example.com" } else { "" }}" }
+        let host = a[at + 1..].lower()
+        if !host.contains(".") || host.contains("@") || (at == 0 && !domains) { fail BadAccess { text: "$name must have addresses like ada@example.com${if domains { " or @example.com" } else { "" }}" } }
+        if at == 0 && is_public_mail(host) { fail BadAccess { text: "everybody can get an address at $host, so $name needs single addresses there" } }
+        out.push(a.lower())
+    }
+    out
+}
+
+/// The role of a new account with this address, or nothing if it may not have one.
+priv fn Access.role_for(a: Access, email: str) -> str {
+    let mine = email.lower()
+    if a.admins.contains(mine) { return "admin" }
+    for r in a.allowed { if r == mine || (r.starts_with("@") && mine.ends_with(r)) { return a.role.clone() } }
+    ""
+}
+
+/// Name and label of each provider.
+pub fn Access.names(a: Access) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if a.with is .Some(c) { for p in bl.auth.providers(c) { out.push((p.name.clone(), p.label.clone())) } }
+    out
+}
+
+priv fn label_of(provider: str) -> str { match provider { "google" => "Google", "github" => "GitHub", _ => provider.clone() } }
+
+@derive(sql.Row)
+priv struct Identity { id: i64, provider: str, email: str, user_id: i64, name: str }
+
+priv const I: str = "SELECT i.id AS id, i.provider AS provider, i.email AS email, i.user_id AS user_id, coalesce(u.name, '') AS name FROM identities i LEFT JOIN users u ON u.id = i.user_id"
+
+priv fn identities() -> Vec<Identity> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<Identity>("$I ORDER BY i.email", [])? }
+
+/// What a login leads to: the key of a session, or why there is none.
+pub enum Entry { In { key: str }, Refused { why: str } }
+
+/// Logs somebody in whom Google or GitHub knows. Accounts are never joined by their address: whoever gets hold of an old one elsewhere would get in.
+pub fn enter(p: bl.auth.Person, a: Access) -> Entry needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    let label = label_of(p.provider)
+    let email = p.email.lower()
+    let how: Vec<Fact> = [told("With", label), told("Address", email)]
+    let known = row_of<Identity>("$I WHERE i.provider = ? AND i.subject = ?", [sql.text(p.provider), sql.text(p.subject)])?
+    if known is .Some(i) {
+        if i.user_id == 0 || i.name == "" { return refused(how, "Account removed", "An admin removed this account.")? }
+        record(Act { who: i.name.clone(), action: "access.login", facts: how.clone() })?
+        return .In { key: new_session(i.user_id)? }
+    }
+    if email == "" { return refused(how, "No confirmed address", "$label has no confirmed email address of you. Confirm it there, then try again.")? }
+    for i in rows_of<Identity>("$I WHERE i.email = ?", [sql.text(email)])? {
+        if i.user_id == 0 || i.name == "" { return refused(how, "Account removed", "An admin removed this account.")? }
+        return refused(how, "Address in use", "The account of this address uses ${label_of(i.provider)}. Log in with that.")?
+    }
+    let role = a.role_for(email)
+    if role == "" { return refused(how, "Address not allowed", "$email is not allowed here. Ask an admin.")? }
+
+    let name = free_name(email)?
+    let now = now_ms()
+    let id = sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
+        // No password matches an empty one.
+        let id = sql.query_one<Number>("INSERT INTO users (name, password, role, created_ms) VALUES (?, '', ?, ?) RETURNING id AS n", [sql.text(name), sql.text(role), sql.int(now)])?.n
+        let _ = sql.exec("INSERT INTO identities (provider, subject, email, user_id) VALUES (?, ?, ?, ?)", [sql.text(p.provider), sql.text(p.subject), sql.text(email), sql.int(id)])?
+        write(Act { who: name.clone(), action: "access.user_added", target: ("user", name.clone()), facts: [told("Role", role_name(role)), told("With", label), told("Address", email)] }, now)?
+        write(Act { who: name.clone(), action: "access.login", facts: how.clone() }, now)?
+        id
+    } } catch { x => fail broken(x) }
+    .In { key: new_session(id)? }
+}
+
+priv fn refused(how: Vec<Fact>, reason: str, why: str) -> Entry needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let facts: Vec<Fact> = [told("Reason", reason)]
+    for f in how { facts.push(f.clone()) }
+    record(Act { who: "unknown", action: "access.login_refused", facts })?
+    .Refused { why: why.clone() }
+}
+
+/// The part before the @, with a number if somebody has that name.
+priv fn free_name(email: str) -> str needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let base = ""
+    for b in std.bytes.of_str(email[0..email.find("@") ?? email.len()]) { if base.len() < 30 && ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_') { base.push_byte(b) } }
+    if base == "" { base = "person" }
+    for i in 1..1_000 {
+        let name = if i == 1 { base.clone() } else { "$base-$i" }
+        if count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? == 0 { return name }
+    }
+    fail bl.Fail.Conflict
+}
+
+/// Lets somebody in again whose account was removed. Their next login makes a new one, if their address is still allowed.
+pub fn let_in(id: i64, who: str) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let .Some(i) = row_of<Identity>("$I WHERE i.id = ? AND i.user_id = 0", [sql.int(id)])? else { fail bl.Fail.NotFound }
+    let _ = acted("DELETE FROM identities WHERE user_id = 0 AND email = ?", [sql.text(i.email)], Act { who: who.clone(), action: "access.user_let_in", target: ("address", i.email.clone()) })?
+}
+
+// ── The way to the provider and back ──
+
+/// What the browser keeps during a login, in a cookie that no script can read.
+@derive(std.Json)
+priv struct Trip { login: bl.auth.Login, back: str }
+
+priv const TRIP_S: i64 = 600
+
+priv fn trip_of(o: Options, req: bl.Req) -> Option<Trip> {
+    let raw = std.enc.hex_decode_vec(req.cookie("${cookie(o)}-trip") ?? "") catch { _ => return .None }
+    let t = std.json.decode<Trip>(std.sys.decode_utf8_lossy(raw)) catch { _ => return .None }
+    if t.login.provider == (req.param("provider") ?? "") { .Some(t) } else { .None }
+}
+
+/// The login page with a reason. The trip is over.
+priv fn not_in(o: Options, why: str) -> bl.Resp { with_cookie(bl.Resp.html(403, login_page(o.access, "", why, "/")), o, "${cookie(o)}-trip", "", 0) }
+
+/// The server handles one request at a time, so another process, the courier, asks the provider. The browser comes back for the result.
+priv fn for_login(o: Options, desk: std.sync.Mutex<Desk>, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    let provider = req.param("provider") ?? ""
+    let .Some(setup) = o.access.with else { fail bl.Fail.NotFound }
+    if route == .LoginWith {
+        if (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { fail bl.Fail.Forbidden }
+        let login = bl.auth.begin(setup, provider, "/login/$provider/back")?
+        let there = bl.auth.login_url(setup, login)?
+        let trip = Trip { login, back: own_path(req.form()?.field("back") ?? "/") }
+        return with_cookie(bl.Resp.html(200, moving_page("Going to ${label_of(provider)}", there, 0)), o, "${cookie(o)}-trip", std.enc.hex_str(std.bytes.of_str(std.json.encode(trip))), TRIP_S)
+    }
+    let .Some(trip) = trip_of(o, req) else { return not_in(o, "The login took too long. Try again.") }
+    let id = hash(trip.login.key)
+    let wait = moving_page("Logging in", "/login/$provider/wait", 1)
+    if route == .LoginBack {
+        let code = req.query("code") ?? ""
+        if code == "" || code.len() > 2_000 { return not_in(o, "The login was canceled.") }
+        if !ask_who(desk, id, trip.login, req.query("state") ?? "", code) { return not_in(o, "Too many people log in at the moment. Try again in a minute.") }
+        hand_out(o, desk)?
+        return bl.Resp.html(200, wait)
+    }
+    match answer_for(desk, id) {
+        .Waiting => bl.Resp.html(200, wait)
+        .Failed { why } => not_in(o, why)
+        .Known { who } => match enter(who, o.access)? {
+            .Refused { why } => not_in(o, why)
+            .In { key } => with_cookie(with_cookie(to(own_path(trip.back)), o, cookie(o), key, SESSION_DAYS * 86_400), o, "${cookie(o)}-trip", "", 0)
+        }
+    }
+}

@@ -1,0 +1,127 @@
+/// Settings from the environment and from a file such as `.env`. An option on the command line wins over the environment, and that over the file.
+namespace buildyard
+
+priv enum Kind { Text, Switch, Secret }
+
+priv struct Setting {
+    name: str
+    kind: Kind = .Text
+    /// The option that it stands for, and the commands that have it.
+    flag: str = ""
+    of: str = ""
+}
+
+// `local` takes what `serve` takes.
+priv const SETTINGS: [Setting; 23] = [
+    Setting { name: "BUILDYARD_URL", flag: "--url", of: "serve" }
+    Setting { name: "BUILDYARD_PORT", flag: "--port", of: "serve" }
+    Setting { name: "BUILDYARD_LISTEN", flag: "--listen", of: "serve" }
+    Setting { name: "BUILDYARD_DATA", flag: "--data", of: "serve user backup restore" }
+    Setting { name: "BUILDYARD_RUNNERS", flag: "--runners", of: "serve" }
+    Setting { name: "BUILDYARD_ALLOW_HOST", kind: .Switch, flag: "--allow-host", of: "serve runner" }
+    Setting { name: "BUILDYARD_BLOCK_LAN", kind: .Switch, flag: "--block-lan", of: "serve runner" }
+    Setting { name: "BUILDYARD_KEY", kind: .Secret }
+    Setting { name: "BUILDYARD_PASSWORD_LOGIN", kind: .Switch }
+    Setting { name: "BUILDYARD_GOOGLE_CLIENT_ID" }
+    Setting { name: "BUILDYARD_GOOGLE_CLIENT_SECRET", kind: .Secret }
+    Setting { name: "BUILDYARD_GITHUB_CLIENT_ID" }
+    Setting { name: "BUILDYARD_GITHUB_CLIENT_SECRET", kind: .Secret }
+    Setting { name: "BUILDYARD_ADMINS" }
+    Setting { name: "BUILDYARD_ALLOWED_EMAILS" }
+    Setting { name: "BUILDYARD_NEW_ROLE" }
+    Setting { name: "BUILDYARD_GITHUB_TOKEN", kind: .Secret }
+    Setting { name: "BUILDYARD_SERVER", flag: "--server", of: "runner" }
+    Setting { name: "BUILDYARD_TOKEN", kind: .Secret }
+    Setting { name: "BUILDYARD_RUNNER_NAME", flag: "--name", of: "runner" }
+    Setting { name: "BUILDYARD_RUNNER_HOME", flag: "--home", of: "runner" }
+    Setting { name: "BUILDYARD_HOME" }
+    Setting { name: "BUILDYARD_ENV_FILE" }
+]
+
+/// What is set, each with where it comes from.
+pub struct Settings { priv all: Vec<(str, str, str)> = [] }
+
+pub fn Settings.get(s: Settings, name: str) -> str { for v in s.all { if v.0 == name { return v.1.clone() } }; "" }
+
+/// Whether a switch is on.
+pub fn Settings.on(s: Settings, name: str, otherwise: bool) -> bool { let v = s.get(name); if v == "" { otherwise } else { v == "true" } }
+
+/// The commands that read settings. `run`, `validate` and `cache` work in folders with code of other people, and take nothing from there.
+priv fn reads_settings(command: str) -> bool { command is "serve" | "local" | "runner" | "courier" | "user" | "backup" | "restore" | "settings" }
+
+/// The file that is named, or `.env` in this folder if there is one. `local` is often started in the folder of a project, whose `.env` is
+/// not for Buildyard and may come from somebody else, so it only takes a file that is named.
+priv fn file_of(args: [str]) -> (str, bool) needs { std.sys.Env } fails { Usage } {
+    for i in 0..args.len { if args[i] == "--env-file" { if i + 1 >= args.len { fail Usage { text: "--env-file needs a value" } }; return (args[i + 1].clone(), true) } }
+    if std.sys.Env.var_non_empty("BUILDYARD_ENV_FILE") is .Some(f) { return (if f == "none" { "" } else { f.clone() }, f != "none") }
+    (if args[0] == "local" { "" } else { ".env" }, false)
+}
+
+/// Reads the settings, and gives the command line with those that are options in front of what was typed.
+pub fn with_settings(args: [str]) -> (Settings, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    let s = Settings {}
+    if args.len == 0 || !reads_settings(args[0]) { return (s, args.to_vec()) }
+    let (file, named) = file_of(args)?
+    for v in std.sys.Env.vars() {
+        if !v.0.starts_with("BUILDYARD_") || v.1.trim() == "" { continue }
+        let .Some(k) = setting(v.0) else { std.sys.Stdio.eprintln("buildyard: there is no setting ${v.0}"); continue }
+        s.all.push((v.0.clone(), good(k, v.1)?, "the environment"))
+    }
+    if file != "" && (named || (std.sys.Fs.exists(file) ?? true)) { s.add(file)? }
+    let typed: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len { if args[i] == "--env-file" { i += 2; continue }; typed.push(args[i].clone()); i += 1 }
+    let command = if args[0] == "local" { "serve" } else { args[0].clone() }
+    // The options begin after the name of a person or a file.
+    let at: u64 = match command { "user" => 3, "backup" | "restore" => 2, _ => 1 }
+    if typed.len() < at { return (s, typed) }
+    let out = typed[0..at].to_vec()
+    for k in SETTINGS {
+        let v = s.get(k.name)
+        if v == "" || !k.of.split(" ").contains(command) { continue }
+        if k.kind is .Switch { if v == "true" { out.push(k.flag.clone()) } } else { out.push(k.flag.clone()); out.push(v) }
+    }
+    for a in typed[at..] { out.push(a.clone()) }
+    (s, out)
+}
+
+priv fn setting(name: str) -> Option<Setting> { for k in SETTINGS { if k.name == name { return .Some(k.clone()) } }; .None }
+
+/// Switches are `true` or `false` from here on.
+priv fn good(k: Setting, value: str) -> str fails { Usage } {
+    if !(k.kind is .Switch) { return value.trim().clone() }
+    match value.trim().lower() { "true" | "1" | "yes" | "on" => "true", "false" | "0" | "no" | "off" => "false", _ => fail Usage { text: "${k.name} must be true or false" } }
+}
+
+/// What the environment does not have already. Names of other programs are left alone, and a wrong one of ours is a mistake. No message shows a value.
+priv fn Settings.add(mut s: Settings, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    let text = std.sys.Fs.read_text(file) catch { _ => fail Usage { text: "cannot read $file" } }
+    let entries = config.dotenv.parse(text, file) catch { x => fail Usage { text: if x.issues.is_empty() { "$file is not valid" } else { "$file is not valid: ${x.issues[0]}" } } }
+    let secret = false
+    for v in entries {
+        if !v.key.starts_with("BUILDYARD_") { continue }
+        let .Some(k) = setting(v.key) else { fail Usage { text: "$file:${v.line}: there is no setting ${v.key}" } }
+        if k.kind is .Secret { secret = true }
+        if v.value.trim() != "" && s.get(v.key) == "" { s.all.push((v.key.clone(), good(k, v.value)?, file.clone())) }
+    }
+    let mode = (std.sys.Fs.stat(file) catch { _ => return }).mode
+    if secret && (mode & 0o077) != 0 { std.sys.Stdio.eprintln("buildyard: other users of this computer can read the secrets in $file. Run chmod 600 $file") }
+}
+
+/// Every setting with its value and where it comes from. Secrets only say that they are set.
+priv fn show_settings(s: Settings) -> str {
+    let out = ""
+    for k in SETTINGS {
+        let (value, from) = ("-", "")
+        for v in s.all { if v.0 == k.name { value = if k.kind is .Secret { "(set)" } else { v.1.clone() }; from = "  from ${v.2}" } }
+        out.push("${k.name}${std.text.repeat(" ", 34 - std.num.min(k.name.len(), 33))}$value$from\n")
+    }
+    out
+}
+
+/// The environment for a runner, whose steps must not get near the secrets of the server.
+priv fn plain_environment() -> Vec<str> needs { std.sys.Env } {
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if !v.0.starts_with("BUILDYARD_") || v.0 == "BUILDYARD_HOME"]
+    env.push("BUILDYARD_ENV_FILE=none")
+    env
+}

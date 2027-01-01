@@ -18,7 +18,7 @@ pub struct Event { pub id: str, pub time: str, pub action: str, pub name: str, p
 @derive(std.Json)
 pub struct Party { pub kind: str, pub name: str }
 
-/// What to write down. `via` is page, webhook, command, runner or server. `action` is one of `ACTIONS`, and the part before its dot one of
+/// What to write down. `via` is page, api, agent, webhook, command, runner or server. `action` is one of `ACTIONS`, and the part before its dot one of
 /// `GROUPS`. `target` is what it was done to, such as `("build", "shop #3")`.
 pub struct Act { pub who: str, pub via: str = "page", pub action: str, pub pipeline: str = "", pub target: (str, str) = NOTHING, pub facts: Vec<Fact> = [] }
 
@@ -27,7 +27,7 @@ priv const NOTHING: (str, str) = ("", "")
 pub const GROUPS: [(str, str); 7] = [("build", "Builds"), ("deploy", "Deployments"), ("approval", "Approvals"), ("environment", "Environments and secrets"), ("pipeline", "Pipelines"), ("access", "Logins, people and tokens"), ("server", "Backups")]
 
 /// Every action with its name.
-pub const ACTIONS: [(str, str); 32] = [
+pub const ACTIONS: [(str, str); 35] = [
     ("build.started", "Build started"), ("build.rebuilt", "Build restarted"), ("build.canceled", "Build canceled")
     ("deploy.started", "Deployment started"), ("deploy.passed", "Deployment passed"), ("deploy.failed", "Deployment failed"), ("deploy.canceled", "Deployment canceled")
     ("approval.approved", "Step approved"), ("approval.rejected", "Step rejected"), ("approval.expired", "Approval expired")
@@ -35,8 +35,9 @@ pub const ACTIONS: [(str, str); 32] = [
     ("environment.secret_set", "Secret set"), ("environment.variable_set", "Variable set"), ("environment.variable_deleted", "Variable deleted")
     ("pipeline.added", "Pipeline added"), ("pipeline.changed", "Pipeline changed"), ("pipeline.secret_replaced", "Webhook secret replaced"), ("pipeline.deleted", "Pipeline deleted")
     ("access.login", "Logged in"), ("access.login_refused", "Login refused"), ("access.logout", "Logged out")
-    ("access.user_added", "User added"), ("access.user_removed", "User removed"), ("access.role_changed", "Role changed"), ("access.password_changed", "Password changed")
+    ("access.user_added", "User added"), ("access.user_removed", "User removed"), ("access.user_let_in", "User let in again"), ("access.role_changed", "Role changed"), ("access.password_changed", "Password changed")
     ("access.token_added", "Runner token added"), ("access.token_replaced", "Runner token replaced"), ("access.token_deleted", "Runner token deleted")
+    ("access.api_token_added", "API token added"), ("access.api_token_deleted", "API token deleted")
     ("server.backup_made", "Backup made"), ("server.restored", "Restored from a backup")
 ]
 
@@ -46,7 +47,7 @@ pub fn Note.outcome(n: Note) -> str {
     match n.action { "access.login_refused" => "refused", "deploy.failed" => "failed", "deploy.canceled" => "canceled", "approval.expired" => "expired", _ => "success" }
 }
 
-pub fn Note.actor_kind(n: Note) -> str { if n.via == "page" { "user" } else { n.via.clone() } }
+pub fn Note.actor_kind(n: Note) -> str { if n.via is "page" | "api" | "agent" { "user" } else { n.via.clone() } }
 
 pub fn Note.details(n: Note) -> Vec<Fact> { std.json.decode<Vec<Fact>>(n.facts) ?? [] }
 

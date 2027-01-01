@@ -12,9 +12,9 @@ priv fn data_folder(given: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.
 }
 
 /// The key for the secrets in the database: BUILDYARD_KEY, or the file `key` in the folder of the server, which the first start makes.
-priv fn sealing_key(data: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Stop } {
+priv fn sealing_key(data: str, given: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Stop } {
     let file = "$data/key"
-    let key = std.sys.Env.var_non_empty("BUILDYARD_KEY") ?? ""
+    let key = given.clone()
     if key == "" { key = (std.sys.Fs.read_text(file) ?? "").trim().clone() }
     if key == "" && !(std.sys.Fs.exists(file) ?? true) {
         key = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } })
@@ -31,6 +31,9 @@ priv fn keep_key(file: str, key: str) needs { std.sys.Fs } fails { Stop } {
         std.sys.Fs.write_all(fd, std.bytes.of_str("$key\n"))?
     } catch { e => fail io(e) }
 }
+
+/// Whether an address is this computer, where nobody is on the way.
+priv fn is_here(url: str) -> bool { yard.runner.is_safe(url) }
 
 priv fn migrate() needs { sql.Db, bl.Log } fails { Stop } {
     // A new folder has no version yet.
@@ -68,20 +71,22 @@ priv fn adding(name: str, data: str, stdin: bool, role: str) -> u8 needs { std.s
     0
 }
 
-priv fn serve(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop } {
-    serving(o) catch {
+priv fn serve(o: ServeOptions, s: Settings) -> u8 needs { std.sys.Host } fails { Stop } {
+    serving(o, s) catch {
         Stop { code, text } => fail Stop { code, text: text.clone() }
         std.sys.IoError { kind, path } => fail Stop { code: 1, text: "$path: ${std.sys.IoKind.message(kind)}" }
         e => fail Stop { code: 1, text: "the database does not open: $e" }
     }
 }
 
-priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.Error, std.sys.IoError } {
+priv fn serving(o: ServeOptions, s: Settings) -> u8 needs { std.sys.Host } fails { Stop, sql.Error, std.sys.IoError } {
     let data = data_folder(o.data)?
     let url = if o.url != "" { o.url.clone() } else { "http://localhost:${o.port}" }
+    let access = access_of(s, url)?
+    if url.starts_with("http://") && !is_here(url) { std.sys.Stdio.eprintln("buildyard: $url has no TLS, so others on the way can read passwords and sessions. Use an https address") }
     provide { bl.Log.Stderr, sql.sqlite.Open("$data/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
-        let key = sealing_key(data)?
+        let key = sealing_key(data, s.get("BUILDYARD_KEY"))?
         let good = yard.web.fits(key) catch { f => fail lost(f) }
         if !good { fail Stop { code: 1, text: "the secrets in the database need another key: the file key that was next to it, or the BUILDYARD_KEY of before" } }
         yard.web.after_start() catch { f => fail lost(f) }
@@ -91,7 +96,7 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
                 let key = password()?
                 yard.web.set_account("admin", key, "server", "server") catch { f => fail lost(f) }
                 print("Log in as admin with the password $key\n")?
-            } else { print("There are no users yet. Add one with buildyard user add NAME\n")? }
+            } else if access.with.is_none() { print("There are no users yet. Add one with buildyard user add NAME\n")? }
         }
         let children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
         defer stop_all(move children)
@@ -101,8 +106,14 @@ priv fn serving(o: ServeOptions) -> u8 needs { std.sys.Host } fails { Stop, sql.
             let me = std.sys.Process.self_path() catch { e => fail io(e) }
             for i in 0..o.runners { children.push_linear(child(o, me, token, "$data/runners/${i + 1}", i + 1)?) }
         }
+        let secret = ""
+        let token = s.get("BUILDYARD_GITHUB_TOKEN")
+        if access.with.is_some() || token != "" {
+            secret = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail Stop { code: 1, text: "the system has no random numbers" } })
+            children.push_linear(courier_child(o, s, url, secret)?)
+        }
         print("Buildyard is at $url\n")?
-        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, bl.Later.Memory, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key }) } {
+        provide { http.SseHub.Memory(http.SseHubConfig { max_topics_per_conn: 1 }), bl.server.Sender, bl.Later.Memory, yard.web.App(yard.web.Options { data: data.clone(), url, local: o.local, key, access, courier: secret, reports: token != "", version: VERSION }) } {
             bl.server.serve_later_on(o.listen, o.port, bl.server.Limits {}) catch {
                 std.sys.IoError { kind, .. } => fail Stop { code: 1, text: "cannot listen on port ${o.port}: ${std.sys.IoKind.message(kind)}" }
                 _ => fail Stop { code: 1, text: "two pages have the same address" }
@@ -121,8 +132,19 @@ priv fn child(o: ServeOptions, me: str, token: str, home: str, n: u64) -> std.sy
     if o.local { std.sys.arg(mut cmd, "--local") }
     if o.allow_host { std.sys.arg(mut cmd, "--allow-host") }
     if o.block_lan { std.sys.arg(mut cmd, "--block-lan") }
-    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "BUILDYARD_TOKEN" && v.0 != "BUILDYARD_KEY"]
+    let env = plain_environment()
     env.push("BUILDYARD_TOKEN=$token")
+    cmd.env = .Some(move env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail io(e) }
+}
+
+/// It gets the secrets that it needs and no others, and not on the command line, which every user of the computer can read.
+priv fn courier_child(o: ServeOptions, s: Settings, url: str, secret: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(std.sys.Process.self_path() catch { e => fail io(e) })
+    std.sys.arg(mut cmd, "courier")
+    let env = plain_environment()
+    for v in [("SERVER", "http://127.0.0.1:${o.port}"), ("TOKEN", secret.clone()), ("URL", url.clone())] { env.push("BUILDYARD_${v.0}=${v.1}") }
+    for name in ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "ADMINS", "ALLOWED_EMAILS", "GITHUB_TOKEN"] { let v = s.get("BUILDYARD_$name"); if v != "" { env.push("BUILDYARD_$name=$v") } }
     cmd.env = .Some(move env)
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail io(e) }
 }
@@ -136,8 +158,9 @@ priv fn stop_all(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } 
     }
 }
 
-priv fn work(o: WorkOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
-    let .Some(token) = std.sys.Env.var_non_empty("BUILDYARD_TOKEN") else { fail Stop { code: 2, text: "set BUILDYARD_TOKEN to a token from the page Runners of the server" } }
+priv fn work(o: WorkOptions, s: Settings) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let token = s.get("BUILDYARD_TOKEN")
+    if token == "" { fail Stop { code: 2, text: "set BUILDYARD_TOKEN to a token from the page Runners of the server" } }
     if !yard.runner.is_safe(o.server) { fail Stop { code: 2, text: "--server must begin with https://, because the token is sent to it" } }
     let name = if o.name != "" { o.name.clone() } else { std.sys.Env.hostname() ?? "runner" }
     let home = if o.home != "" { o.home.clone() } else { "${state_folder()?}/runner/${yard.run.short_hash("${o.server} $name")}" }

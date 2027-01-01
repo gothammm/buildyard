@@ -17,9 +17,9 @@ pub fn is_safe(server: str) -> bool {
 }
 
 /// Keeps connections open for the next request, and for less time than the server does.
-priv fn connections(l: Link) -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: is_safe(l.server), allow_private_ips: true, idle_pool_timeout_ms: 20_000 } }
+pub fn connections(l: Link) -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: is_safe(l.server), allow_private_ips: true, idle_pool_timeout_ms: 20_000 } }
 
-priv const LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+priv const LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 12_000, total_ms: 15_000, idle_ms: 12_000 }
 /// The server answers a waiting runner after 10 seconds at the latest. In between, the runner looks whether it has to stop.
 priv const PATIENT: http.ClientTimeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 10_000, total_ms: 20_000, idle_ms: 200 }
 /// For the last words of a runner that somebody waits for.
@@ -183,3 +183,15 @@ priv fn last(mut s: Stream, l: Link, job: i64, lease: str, hurry: bool) needs { 
         if s.at == before { if hurry { return }; pause(500) }
     }
 }
+
+// ── The courier, which waits for errands the same way ──
+
+/// What to do next as JSON, empty if there is nothing yet, or `None` if the server does not answer or does not know this courier.
+pub fn errand(l: Link) -> Option<str> needs { Net } {
+    match ask(l, http.ClientRequest.post("${l.server}/api/courier/next"), "") {
+        .Said { status, body, .. } => if status == 200 { .Some(std.sys.decode_utf8_lossy(body)) } else { .None }
+        .Silence { .. } => .None
+    }
+}
+
+pub fn errand_done(l: Link, body: str) needs { Net } { let _ = ask(l, http.ClientRequest.post("${l.server}/api/courier/done").with_json_body(body), "") }

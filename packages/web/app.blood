@@ -2,12 +2,15 @@
 namespace yard.web
 
 @derive(Copy, Eq)
-priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, People, AddPerson, SetRole, NewPassword, RemovePerson, ApiAudit, ApiBuilds, ApiDeployments, PipeSettings, SavePipe, NewSecret, DropPipe }
+priv enum Route { Home, Login, DoLogin, Logout, New, DoNew, Pipe, Start, Show, Cancel, Rebuild, Log, Rows, Runners, AddToken, RemoveToken, Settings, Password, Theme, Events, File, Hook, Health, Claim, Beat, PutLog, Plan, PutOut, GetOut, Finish, Wait, Bye, Env, SaveEnv, SetVariable, DropVariable, DropEnv, Decide, Audit, AuditFile, People, AddPerson, SetRole, NewPassword, RemovePerson, ApiAudit, ApiPipelines, ApiBuilds, ApiBuild, ApiFailure, ApiLog, ApiEnvironments, ApiDeployments, ApiRunners, ApiStart, ApiCancel, ApiRebuild, Mcp, LoginWith, LoginBack, LoginWait, LetIn, AddApiToken, DropApiToken, Courier, CourierDone, PipeSettings, SavePipe, NewSecret, DropPipe }
 
 priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .get("/", .Home)
     .get("/login", .Login)
     .post("/login", .DoLogin)
+    .post("/login/{provider}", .LoginWith)
+    .get("/login/{provider}/back", .LoginBack)
+    .get("/login/{provider}/wait", .LoginWait)
     .post("/logout", .Logout)
     .get("/new", .New)
     .post("/new", .DoNew)
@@ -36,10 +39,22 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .post("/people/{id}/role", .SetRole)
     .post("/people/{id}/password", .NewPassword)
     .post("/people/{id}/remove", .RemovePerson)
+    .post("/people/{id}/let-in", .LetIn)
+    .post("/settings/tokens", .AddApiToken)
+    .post("/settings/tokens/{id}/remove", .DropApiToken)
     .get("/audit", .Audit)
     .get("/audit/file", .AuditFile)
     .get("/api/audit", .ApiAudit)
+    .get("/api/pipelines", .ApiPipelines)
+    .get("/api/runners", .ApiRunners)
     .get("/api/pipelines/{slug}/builds", .ApiBuilds)
+    .post("/api/pipelines/{slug}/builds", .ApiStart)
+    .get("/api/pipelines/{slug}/builds/{number}", .ApiBuild)
+    .get("/api/pipelines/{slug}/builds/{number}/failure", .ApiFailure)
+    .get("/api/pipelines/{slug}/builds/{number}/steps/{step}/log", .ApiLog)
+    .post("/api/pipelines/{slug}/builds/{number}/cancel", .ApiCancel)
+    .post("/api/pipelines/{slug}/builds/{number}/rebuild", .ApiRebuild)
+    .get("/api/pipelines/{slug}/environments", .ApiEnvironments)
     .get("/api/pipelines/{slug}/environments/{env}/deployments", .ApiDeployments)
     .get("/settings", .Settings)
     .post("/password", .Password)
@@ -57,6 +72,10 @@ priv const ROUTES: bl.Router<Route> = bl.Router.new<Route>()
     .put("/api/runner/jobs/{id}/outputs", .PutOut)
     .get("/api/runner/jobs/{id}/outputs/{from}", .GetOut)
     .post("/api/runner/jobs/{id}/finish", .Finish)
+    .post("/api/courier/next", .Courier)
+    .post("/api/courier/done", .CourierDone)
+    .get("/mcp", .Mcp)
+    .post("/mcp", .Mcp)
 
 priv const CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
@@ -69,6 +88,13 @@ pub struct Options {
     pub local: bool
     /// 64 hex digits. It encrypts the secrets in the database, and is not in there.
     pub key: str
+    /// Who can log in, and how.
+    pub access: Access = Access {}
+    /// The secret of the courier, or nothing if there is none.
+    pub courier: str = ""
+    /// Whether the courier can send results to GitHub.
+    pub reports: bool = false
+    pub version: str = "0"
 }
 
 pub bundle Uses = { sql.Db, bl.Log, bl.Live, bl.Later, std.sys.Clock, std.sys.Random, std.sys.Fs }
@@ -76,6 +102,7 @@ pub bundle Uses = { sql.Db, bl.Log, bl.Live, bl.Later, std.sys.Clock, std.sys.Ra
 pub layer App(o: Options): bl.Web needs { Uses } {
     let tidied: std.cell.Cell<i64> = std.cell.Cell.new(0i64)
     let bell: std.sync.Mutex<Bell> = new_bell()
+    let desk: std.sync.Mutex<Desk> = new_desk()
     let well: std.cell.Cell<bool> = std.cell.Cell.new(true)
 
     fn respond(req: bl.Req) -> bl.Resp {
@@ -87,8 +114,9 @@ pub layer App(o: Options): bl.Web needs { Uses } {
             match try tidy(o.data) { .Ok(_) => well.set(true), .Err(_) => { well.set(false); bl.Log.error("housekeeping did not finish") } }
             rings = true
         }
-        let r = bl.secure_headers(req) { req => answer(o, bell, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
+        let r = bl.secure_headers(req) { req => answer(o, bell, desk, req).with_default_header("content-security-policy", CSP).with_default_header("cache-control", "no-store") }
         if req.path == "/healthz" && !well.get() { return bl.Resp.text(503, "the database does not take changes") }
+        if rings && o.courier != "" { hand_out(o, desk) catch { _ => bl.Log.error("the courier was not told") } }
         if rings { ring(bell) catch { _ => bl.Log.error("waiting runners were not told") } }
         r
     }
@@ -120,12 +148,12 @@ priv fn why(f: bl.Fail) -> str {
     }
 }
 
-priv fn answer(o: Options, bell: std.sync.Mutex<Bell>, req: bl.Req) -> bl.Resp needs { Uses } {
-    match try handle(o, bell, req) {
+priv fn answer(o: Options, bell: std.sync.Mutex<Bell>, desk: std.sync.Mutex<Desk>, req: bl.Req) -> bl.Resp needs { Uses } {
+    match try handle(o, bell, desk, req) {
         .Ok(r) => r.clone()
         .Err(f) => {
             // Programs get JSON, people a page.
-            if req.path.starts_with("/api/") || req.path.starts_with("/hooks/") || req.path.starts_with("/jobs/") || req.path == "/events" { return f.to_resp() }
+            if req.path.starts_with("/api/") || req.path.starts_with("/hooks/") || req.path.starts_with("/jobs/") || req.path == "/events" || req.path == "/mcp" { return f.to_resp() }
             if f is .Unauthorized { return to("/login?back=${if req.method == "GET" { req.path.clone() } else { "/" }}") }
             let (title, text) = match f { .NotFound => ("Not found", "There is nothing at this address."), .Forbidden => ("Not allowed", "This page was open for too long. Go back, load it again and repeat it."), _ => ("It did not work", e(why(f))) }
             bl.Resp.html(f.status(), problem_page(Shell { title: title.clone(), name: "", here: "" }, title, text))
@@ -147,15 +175,15 @@ priv fn theme(req: bl.Req) -> str { match req.cookie("theme") ?? "" { "light" =>
 /// What is before the login or for runners never gets here, so nobody passes.
 priv fn least(r: Route) -> str {
     match r {
-        .Home | .Pipe | .Show | .Env | .Log | .Rows | .Runners | .Events | .ApiBuilds | .ApiDeployments | .Settings | .Password | .Theme | .Logout => "viewer"
+        .Home | .Pipe | .Show | .Env | .Log | .Rows | .Runners | .Events | .ApiPipelines | .ApiBuilds | .ApiBuild | .ApiFailure | .ApiLog | .ApiEnvironments | .ApiDeployments | .ApiRunners | .AddApiToken | .DropApiToken | .Settings | .Password | .Theme | .Logout => "viewer"
         .Start | .Cancel | .Rebuild => "member"
         .New | .DoNew | .Decide | .SaveEnv | .SetVariable | .DropVariable | .DropEnv | .PipeSettings | .SavePipe | .NewSecret => "maintainer"
-        .AddToken | .RemoveToken | .Audit | .AuditFile | .ApiAudit | .People | .AddPerson | .SetRole | .NewPassword | .RemovePerson | .DropPipe => "admin"
-        .Login | .DoLogin | .File | .Hook | .Health | .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => "nobody"
+        .AddToken | .RemoveToken | .Audit | .AuditFile | .ApiAudit | .People | .AddPerson | .SetRole | .NewPassword | .RemovePerson | .LetIn | .DropPipe => "admin"
+        .Login | .DoLogin | .LoginWith | .LoginBack | .LoginWait | .Courier | .CourierDone | .ApiStart | .ApiCancel | .ApiRebuild | .Mcp | .File | .Hook | .Health | .Claim | .Beat | .PutLog | .Plan | .PutOut | .GetOut | .Finish | .Wait | .Bye => "nobody"
     }
 }
 
-priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, desk: std.sync.Mutex<Desk>, sent: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let (route, req) = ROUTES.resolve(sent)?
     match route {
         .Health => { let sick = illness(o.data); return bl.Resp.text(if sick == "" { 200 } else { 503 }, if sick == "" { "ok" } else { sick }) }
@@ -169,9 +197,10 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             let plain = std.compress.gzip.decompress(data, 4_194_304) catch { _ => fail bl.Fail.Internal }
             return bl.Resp.bytes(200, move plain, a.0).with_header("cache-control", keep).with_header("vary", "accept-encoding")
         }
-        .Login => return bl.Resp.html(200, login_page("", "", own_path(req.query("back") ?? "/")))
+        .Login => return bl.Resp.html(200, login_page(o.access, "", "", own_path(req.query("back") ?? "/")))
         .DoLogin => {
             if (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { fail bl.Fail.Forbidden }
+            if !o.access.password { fail bl.Fail.NotFound }
             let form = req.form()?
             let name = (form.field("name") ?? "").trim().lower()
             let back = own_path(form.field("back") ?? "/")
@@ -179,10 +208,25 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             let device = device_of(o.key, name, req.cookie(marked) ?? "")?
             let key = match try log_in(name, form.field("password") ?? "", device) {
                 .Ok(k) => k.clone()
-                .Err(f) => return bl.Resp.html(f.status(), login_page(name, why(f), back))
+                .Err(f) => return bl.Resp.html(f.status(), login_page(o.access, name, why(f), back))
             }
             let r = with_cookie(to(back), o, cookie(o), key, SESSION_DAYS * 86_400)
             return if device == "" { with_cookie(move r, o, marked, device_mark(o.key, name)?, 365 * 86_400) } else { r }
+        }
+        .LoginWith | .LoginBack | .LoginWait => return for_login(o, desk, route, req)?
+        .Courier | .CourierDone => {
+            if o.courier == "" || !std.crypto.ct_eq(req.header("authorization") ?? "", "Bearer ${o.courier}") { fail .Unauthorized }
+            if route == .Courier { return next_errand(o, desk)? }
+            errand_done(desk, req.json<Done>()?)?
+            return bl.Resp.empty(204)
+        }
+        // A session of a browser never counts here.
+        .Mcp => return for_agent(o, caller(req, "agent")?, req)?
+        .ApiStart | .ApiCancel | .ApiRebuild => return for_program(o, caller(req, "api")?, route, req)?
+        .ApiPipelines | .ApiBuilds | .ApiBuild | .ApiFailure | .ApiLog | .ApiEnvironments | .ApiDeployments | .ApiRunners => if (req.header("authorization") ?? "") != "" {
+            let c = caller(req, "api")?
+            if !allows(c.user.role, least(route)) { fail .Forbidden }
+            return for_reader(o, route, req)?
         }
         .Hook => return hook(o, req)?
         .Wait | .GetOut | .Bye => return for_runner(o, bell, runner_token(req)?, route, req)?
@@ -207,6 +251,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         if req.path.starts_with("/api/") || req.path.starts_with("/jobs/") { fail bl.Fail.Forbidden }
         return bl.Resp.html(403, problem_page(Shell { title: "Not allowed", here: "", live: "", ..shell }, "Not allowed", "This needs the role ${role_name(needs_)}. Yours is ${role_name(me.role)}. An admin can change it."))
     }
+    if req.path.starts_with("/api/") && route != .ApiAudit { return for_reader(o, route, req)? }
     let pipe: Option<Pipeline> = if req.param("slug") is .Some(s) { pipeline(s)? } else { .None }
     match route {
         .Home => return bl.Resp.html(200, home_page(shell)?)
@@ -232,9 +277,18 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
             return bl.Resp.html(if wrong == "" { 200 } else { 422 }, runners_page(Shell { title: "Runners", here: "Runners", live: "", ..shell }, csrf, made, wrong, o.url)?)
         }
         .RemoveToken => { remove_token(number(req.param("id"))?, me.name, "page")?; end_lost()?; return to("/runners") }
-        .People => return bl.Resp.html(200, people_page(Shell { title: "People", here: "People", live: "", ..shell }, csrf, ("", ""), "")?)
-        .AddPerson | .SetRole | .NewPassword | .RemovePerson => return for_people(route, req, form, me, csrf, Shell { title: "People", here: "People", live: "", ..shell })?
-        .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "", req.query("done").is_some()))
+        .People => return bl.Resp.html(200, people_page(Shell { title: "People", here: "People", live: "", ..shell }, o.access, csrf, ("", ""), "")?)
+        .LetIn => { let_in(number(req.param("id"))?, me.name)?; return to("/people") }
+        .AddPerson | .SetRole | .NewPassword | .RemovePerson => return for_people(o, route, req, form, me, csrf, Shell { title: "People", here: "People", live: "", ..shell })?
+        .Settings => return bl.Resp.html(200, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, me, o.url, csrf, "", req.query("done").is_some())?)
+        .AddApiToken | .DropApiToken => {
+            if route == .DropApiToken { remove_api_token(me, number(req.param("id"))?)?; return to("/settings#tokens") }
+            let page = Shell { title: "Settings", here: "Settings", live: "", ..shell }
+            return match try add_api_token(me, given(form, "name"), given(form, "right") == "build", number(.Some(given(form, "days")))?) {
+                .Ok(k) => bl.Resp.html(200, settings_page(page, me, o.url, csrf, "", false, k)?)
+                .Err(f) => bl.Resp.html(422, settings_page(page, me, o.url, csrf, "", false, "", why(f))?)
+            }
+        }
         .Audit | .AuditFile | .ApiAudit => {
             let c = Chosen { who: req.query("who") ?? "", group: req.query("group") ?? "", pipeline: req.query("pipeline") ?? "", event: req.query("event") ?? "" }
             if route == .AuditFile { return bl.Resp.bytes(200, std.bytes.of_str(csv_of(c)?), "text/csv; charset=utf-8").with_header("content-disposition", "attachment; filename=\"audit.csv\"") }
@@ -250,7 +304,7 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         }
         .Password => {
             let wrong = if !matches(form.field("old") ?? "", me.password) { "the current password is wrong" } else { wrong_account(me.name, form.field("new") ?? "") }
-            if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)) }
+            if wrong != "" { return bl.Resp.html(422, settings_page(Shell { title: "Settings", here: "Settings", live: "", ..shell }, me, o.url, csrf, "${wrong[0..1].upper()}${wrong[1..]}.", false)?) }
             set_account(me.name, form.field("new") ?? "", me.name, "page")?
             return with_cookie(to("/settings?done=1"), o, cookie(o), new_session(me.id)?, SESSION_DAYS * 86_400)
         }
@@ -280,17 +334,6 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
         return to("/p/${p.slug}/${start(p, Start { branch, source: "page", by: me.name.clone() })?}")
     }
     if route == .PipeSettings || route == .SavePipe || route == .NewSecret || route == .DropPipe { return for_pipeline(o, route, form, p, me, csrf, Shell { title: "Settings · ${p.name}", live: "", ..shell })? }
-    if route == .ApiBuilds {
-        let l = builds(p.id, req.query("cursor") ?? "", limit(req)?)?
-        return bl.Resp.json(200, BuildPart { items: [BuildItem { number: b.number, state: b.state.clone(), source: b.source.clone(), branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), started_by: b.created_by.clone(), created_ms: b.created_ms, started_ms: b.started_ms, finished_ms: b.finished_ms } for b in l.rows], newer: l.newer.clone(), older: l.older.clone() })
-    }
-    if route == .ApiDeployments {
-        let .Some(x) = environment(p.id, req.param("env") ?? "")? else { fail bl.Fail.NotFound }
-        let l = deployments(x.id, req.query("cursor") ?? "", limit(req)?)?
-        let items: Vec<DeploymentItem> = []
-        for j in l.rows { let b = build_of(j.build_id)?; items.push(DeploymentItem { build: b.number, step: j.step.clone(), state: j.state.clone(), commit: b.commit_sha.clone(), branch: b.branch.clone(), approved_by: j.decided_by.clone(), runner: j.runner.clone(), started_ms: j.started_ms, finished_ms: j.finished_ms }) }
-        return bl.Resp.json(200, DeploymentPart { items, newer: l.newer.clone(), older: l.older.clone() })
-    }
     if route == .Env || route == .SaveEnv || route == .SetVariable || route == .DropVariable || route == .DropEnv { return for_environment(o, route, req, form, p, me, csrf, shell)? }
     let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
     match route {
@@ -317,8 +360,6 @@ priv fn handle(o: Options, bell: std.sync.Mutex<Bell>, sent: bl.Req) -> bl.Resp 
 
 @derive(std.Json)
 priv struct AuditPart { items: Vec<Event>, newer: str, older: str }
-@derive(std.Json)
-priv struct BuildItem { number: i64, state: str, source: str, branch: str, commit: str, message: str, author: str, started_by: str, created_ms: i64, started_ms: i64, finished_ms: i64 }
 @derive(std.Json)
 priv struct BuildPart { items: Vec<BuildItem>, newer: str, older: str }
 @derive(std.Json)
@@ -366,8 +407,9 @@ priv fn for_pipeline(o: Options, route: Route, form: bl.Form, p: Pipeline, me: U
     }
 }
 
-priv fn for_people(route: Route, req: bl.Req, form: bl.Form, me: User, csrf: str, s: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
+priv fn for_people(o: Options, route: Route, req: bl.Req, form: bl.Form, me: User, csrf: str, s: Shell) -> bl.Resp needs { Uses } fails { bl.Fail } {
     let none = ("", "")
+    if !o.access.password && (route == .AddPerson || route == .NewPassword) { fail .NotFound }
     if route == .AddPerson {
         let name = given(form, "name").lower()
         let role = given(form, "role")
@@ -376,21 +418,21 @@ priv fn for_people(route: Route, req: bl.Req, form: bl.Form, me: User, csrf: str
         if wrong == "" && !is_role(role) { wrong = "the role does not exist" }
         // Otherwise this would change the password of somebody.
         if wrong == "" && count("SELECT count(*) AS n FROM users WHERE name = ?", [sql.text(name)])? > 0 { wrong = "there is a person with this name" }
-        if wrong != "" { return bl.Resp.html(422, people_page(s, csrf, none, "${wrong[0..1].upper()}${wrong[1..]}.")?) }
+        if wrong != "" { return bl.Resp.html(422, people_page(s, o.access, csrf, none, "${wrong[0..1].upper()}${wrong[1..]}.")?) }
         set_account(name, key, me.name, "page", role)?
-        return bl.Resp.html(200, people_page(s, csrf, (name, key), "")?)
+        return bl.Resp.html(200, people_page(s, o.access, csrf, (name, key), "")?)
     }
     let m = member(number(req.param("id"))?)?
     if route == .NewPassword {
         let key = new_password()?
         set_account(m.name, key, me.name, "page")?
         // Their own session has ended with this, and the page still shows the password.
-        return bl.Resp.html(200, people_page(s, csrf, (m.name.clone(), key), "")?)
+        return bl.Resp.html(200, people_page(s, o.access, csrf, (m.name.clone(), key), "")?)
     }
     let done = if route == .SetRole { try set_role(m.id, given(form, "role"), me.name, "page") } else { try remove_person(m.id, me.name, "page") }
     match done {
         .Ok(_) => to(if m.id == me.id { "/" } else { "/people" })
-        .Err(.Conflict) => bl.Resp.html(409, people_page(s, csrf, none, "${m.name} is the only admin. Make somebody else an admin first.")?)
+        .Err(.Conflict) => bl.Resp.html(409, people_page(s, o.access, csrf, none, "${m.name} is the only admin. Make somebody else an admin first.")?)
         .Err(f) => fail f.clone()
     }
 }

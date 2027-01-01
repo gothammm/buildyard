@@ -6,6 +6,8 @@ Workspace {
         // The HTTP stack: root certificates, sockets and timers.
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        // Login with Google and GitHub.
+        Grant { via: ["bl.auth", "bl.orm"], source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", path: "packages/orm" }, caps: [.Clock] }
         // SQLite: the database file.
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

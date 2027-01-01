@@ -1,0 +1,33 @@
+/// Which setting wins, and what a file cannot do.
+namespace buildyard
+
+priv fn folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let f = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/buildyard-settings-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.make_dir_all(f)?
+    f
+}
+
+test "the command line wins over the file, and a file has no unknown names of ours" {
+    provide { std.sys.Host } {
+        let at = folder()?
+        defer { std.sys.Fs.remove_tree(at) ?? () }
+        let f = "$at/env"
+        std.sys.Fs.write(f, std.bytes.of_str("# a comment\nBUILDYARD_PORT=9000\nBUILDYARD_ALLOW_HOST=yes\nBUILDYARD_BLOCK_LAN=false\nBUILDYARD_KEY=\"abc\"\nDATABASE_URL=other\n"))?
+        let (s, args) = with_settings(["serve", "--env-file", f.clone(), "--port", "9100"])?
+        assert args == ["serve", "--port", "9000", "--allow-host", "--port", "9100"]
+        assert s.get("BUILDYARD_KEY") == "abc" && !show_settings(s).contains("abc") && show_settings(s).contains("(set)")
+        let .Serve { o } = read(args)? else { fail Usage { text: "not serve" } }
+        assert o.port == 9100 && o.allow_host && !o.block_lan
+        // The name of a person stays where it was.
+        let (_, add) = with_settings(["user", "add", "ada", "--env-file", f.clone()])?
+        assert add == ["user", "add", "ada"]
+        // Commands for the code of other people read nothing.
+        let (none, run) = with_settings(["run", "test"])?
+        assert run == ["run", "test"] && none.get("BUILDYARD_KEY") == ""
+        for bad in ["BUILDYARD_ALLOWED_EMAIL=a@b.co\n", "BUILDYARD_BLOCK_LAN=maybe\n", "BUILDYARD_KEY=\"abc\n"] {
+            std.sys.Fs.write(f, std.bytes.of_str(bad))?
+            assert (try with_settings(["serve", "--env-file", f.clone()])) is .Err(_)
+        }
+        assert (try with_settings(["serve", "--env-file", "$f-not-there"])) is .Err(_)
+    }
+}

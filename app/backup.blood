@@ -29,14 +29,14 @@ priv fn tar(args: [str]) needs { std.sys.Process } fails { Stop } {
 
 priv fn size_text(n: u64) -> str { if n < 1_000_000 { "${n / 1_000 + 1} kB" } else { "${n / 1_000_000} MB" } }
 
-priv fn backup(file: str, data: str) -> u8 needs { std.sys.Host } fails { Stop } {
+priv fn backup(file: str, data: str, s: Settings) -> u8 needs { std.sys.Host } fails { Stop } {
     let folder = data_folder(data)?
     if !(std.sys.Fs.exists("$folder/buildyard.db") ?? false) { fail Stop { code: 1, text: "there is no database in $folder" } }
     if std.sys.Fs.exists(file) ?? true { fail Stop { code: 1, text: "$file exists" } }
     alone<(), Stop>(folder) { work => pack(file, folder, work)? }?
     let size = (std.sys.Fs.stat(file) catch { e => fail io(e) }).len
     print("Wrote $file, ${size_text(size)}\n")?
-    std.sys.Stdio.eprintln(if std.sys.Env.var_non_empty("BUILDYARD_KEY").is_some() { "Keep BUILDYARD_KEY in another place. Without it, nobody can open the secrets in the backup." } else { "Keep a copy of $folder/key in another place. Without it, nobody can open the secrets in the backup." })
+    std.sys.Stdio.eprintln(if s.get("BUILDYARD_KEY") != "" { "Keep BUILDYARD_KEY in another place. Without it, nobody can open the secrets in the backup." } else { "Keep a copy of $folder/key in another place. Without it, nobody can open the secrets in the backup." })
     0
 }
 
@@ -72,7 +72,7 @@ priv fn packing(file: str, folder: str, work: str) needs { std.sys.Host } fails 
     }
 }
 
-priv fn restore(file: str, data: str, key_file: str) -> u8 needs { std.sys.Host } fails { Stop } {
+priv fn restore(file: str, data: str, key_file: str, s: Settings) -> u8 needs { std.sys.Host } fails { Stop } {
     if !(std.sys.Fs.exists(file) ?? false) { fail Stop { code: 1, text: "there is no file $file" } }
     let folder = data_folder(data)?
     // Nothing is ever replaced, so a wrong command cannot delete a server.
@@ -83,21 +83,21 @@ priv fn restore(file: str, data: str, key_file: str) -> u8 needs { std.sys.Host 
         if !yard.core.is_hex(text, 64) { fail Stop { code: 2, text: "$key_file must have 64 hex digits" } }
         keep_key("$folder/key", text)?
     }
-    if std.sys.Env.var_non_empty("BUILDYARD_KEY").is_none() && !(std.sys.Fs.exists("$folder/key") ?? false) { fail Stop { code: 2, text: "the key of the server is missing. Give the copy of its file key with --key FILE, or set BUILDYARD_KEY" } }
-    match (try alone<i64, Stop>(folder) { work => unpack(file, folder, work)? }) {
+    if s.get("BUILDYARD_KEY") == "" && !(std.sys.Fs.exists("$folder/key") ?? false) { fail Stop { code: 2, text: "the key of the server is missing. Give the copy of its file key with --key FILE, or set BUILDYARD_KEY" } }
+    match (try alone<i64, Stop>(folder) { work => unpack(file, folder, work, s.get("BUILDYARD_KEY"))? }) {
         .Ok(n) => {
             print("Restored ${counted(n.to_u64(), "pipeline")} into $folder\n")?
-            std.sys.Stdio.eprintln("People, roles and runner tokens are as they were then. Builds that were going on are canceled, and everybody has to log in again.")
+            std.sys.Stdio.eprintln("People, roles and runner tokens are as they were then. Builds that were going on are canceled, everybody has to log in again, and API tokens have ended.")
             0
         }
-        .Err(s) => {
+        .Err(x) => {
             if key_file != "" { std.sys.Fs.remove("$folder/key") ?? () }
-            fail Stop { code: s.code, text: s.text.clone() }
+            fail Stop { code: x.code, text: x.text.clone() }
         }
     }
 }
 
-priv fn unpack(file: str, folder: str, work: str) -> i64 needs { std.sys.Host } fails { Stop } {
+priv fn unpack(file: str, folder: str, work: str, key: str) -> i64 needs { std.sys.Host } fails { Stop } {
     // The tar of macOS does not look at the checksum.
     let _ = yard.run.output_of("gzip", ["-t", file.clone()], "") catch { _ => fail Stop { code: 1, text: "$file is damaged, or not a backup of Buildyard" } }
     tar(["-xzf", file.clone(), "-C", work.clone(), "--no-same-owner"])?
@@ -112,7 +112,7 @@ priv fn unpack(file: str, folder: str, work: str) -> i64 needs { std.sys.Host } 
         logs.push(e.name.clone())
     }
     if !(std.sys.Fs.exists("$work/buildyard.db") ?? false) { fail Stop { code: 1, text: "$file is not a backup of Buildyard: it has no database" } }
-    let n = checked(folder, work) catch { Stop { code, text } => fail Stop { code, text: text.clone() }, e => fail Stop { code: 1, text: "the database in the backup does not open: $e" } }
+    let n = checked(folder, work, key) catch { Stop { code, text } => fail Stop { code, text: text.clone() }, e => fail Stop { code: 1, text: "the database in the backup does not open: $e" } }
     try {
         for name in logs { std.sys.Fs.rename("$work/logs/$name", "$folder/logs/$name")? }
         // The database comes last: without it there is no server yet, and the command can run again.
@@ -122,10 +122,10 @@ priv fn unpack(file: str, folder: str, work: str) -> i64 needs { std.sys.Host } 
     n
 }
 
-priv fn checked(folder: str, work: str) -> i64 needs { std.sys.Host } fails { Stop, sql.Error } {
+priv fn checked(folder: str, work: str, given: str) -> i64 needs { std.sys.Host } fails { Stop, sql.Error } {
     provide { bl.Log.Stderr, sql.sqlite.Open("$work/buildyard.db", sql.sqlite.OpenOptions {}) } {
         migrate()?
-        let key = sealing_key(folder)?
+        let key = sealing_key(folder, given)?
         let good = yard.web.fits(key) catch { f => fail lost(f) }
         if !good { fail Stop { code: 1, text: "the key is not the one of this backup" } }
         let n = yard.web.after_restore(work) catch { f => fail lost(f) }

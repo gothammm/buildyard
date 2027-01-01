@@ -6,13 +6,15 @@ pub const HOME: str = "https://gothammm.github.io/buildyard"
 priv struct Doc { file: str, slug: str, title: str, about: str }
 
 /// In the order of the navigation.
-priv const DOCS: [Doc; 6] = [
+priv const DOCS: [Doc; 8] = [
     Doc { file: "START", slug: "start", title: "Get started", about: "Install Buildyard and run your first build" }
     Doc { file: "PIPELINE", slug: "pipeline", title: "Pipeline file", about: "Every property of .buildyard/pipeline.yml, with examples and failure codes" }
     Doc { file: "TEAM", slug: "team", title: "Work with a server", about: "Webhooks, environments, approvals, roles and runners" }
     Doc { file: "SERVER", slug: "server", title: "Run a server", about: "Set up a Linux machine with TLS, backups and monitoring" }
+    Doc { file: "CONFIGURATION", slug: "configuration", title: "Configuration", about: "Every setting, the .env file, and login with Google and GitHub" }
     Doc { file: "COMMANDS", slug: "commands", title: "Commands", about: "Every command of the program, its options and exit status" }
-    Doc { file: "AI", slug: "ai", title: "AI agents", about: "How an agent reads these docs, writes a pipeline and reads a failure" }
+    Doc { file: "API", slug: "api", title: "API", about: "Read builds, failures and logs as JSON, and start builds with a token" }
+    Doc { file: "AI", slug: "ai", title: "AI agents", about: "Connect an agent to a server with MCP, and let it write pipelines and read failures" }
 ]
 
 /// A place on a page. `deep` is one under another.

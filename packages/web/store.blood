@@ -108,24 +108,27 @@ priv fn remove_builds(data: str, ids: Vec<i64>) needs { sql.Db, bl.Log, std.sys.
     sql.tx_write() { mut t => provide { sql.InTx(t.id()) } { for id in ids { let _ = sql.exec("DELETE FROM builds WHERE id = ?", [sql.int(id)])? } } } catch { x => fail broken(x) }
 }
 
-pub struct Start { pub branch: str, pub commit: str = "", pub message: str = "", pub author: str = "", pub source: str, pub by: str = "" }
+/// `via` is how it was asked for, if the source does not say it. `token` is the id and the name of the API token that did.
+pub struct Start { pub branch: str, pub commit: str = "", pub message: str = "", pub author: str = "", pub source: str, pub by: str = "", pub via: str = "", pub token: (i64, str) = NO_TOKEN }
+
+priv const NO_TOKEN: (i64, str) = (0, "")
 
 /// Makes a build with the job that reads its pipeline file, and gives its number.
 pub fn start(p: Pipeline, s: Start) -> i64 needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
     let now = now_ms()
     sql.tx_write() { mut t => provide { sql.InTx(t.id()) } {
         let n = sql.query_one<Number>("UPDATE pipelines SET next_number = next_number + 1 WHERE id = ? RETURNING next_number - 1 AS n", [sql.int(p.id)])?.n
-        let _ = sql.exec("INSERT INTO builds (pipeline_id, number, state, source, commit_sha, branch, message, author, definition, created_by, created_ms) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, '', ?, ?)", [sql.int(p.id), sql.int(n), sql.text(s.source), sql.text(s.commit), sql.text(s.branch), sql.text(s.message), sql.text(s.author), sql.text(s.by), sql.int(now)])?
+        let _ = sql.exec("INSERT INTO builds (pipeline_id, number, state, source, commit_sha, branch, message, author, definition, created_by, created_ms, api_token) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, '', ?, ?, ?)", [sql.int(p.id), sql.int(n), sql.text(s.source), sql.text(s.commit), sql.text(s.branch), sql.text(s.message), sql.text(s.author), sql.text(s.by), sql.int(now), sql.int(s.token.0)])?
         let _ = sql.exec("INSERT INTO jobs (build_id, place, step, label, queue, system, isolation, on_host, state, queued_ms) SELECT id, ?, 'pipeline', 'Load pipeline', ?, '', 'none', 0, 'queued', ? FROM builds WHERE pipeline_id = ? AND number = ?", [sql.int(PLAN), sql.text(p.queue), sql.int(now), sql.int(p.id), sql.int(n)])?
         let again = s.source == "rebuild"
-        write(Act { who: if s.by == "" { s.source.clone() } else { s.by.clone() }, via: if s.source == "webhook" { "webhook" } else { "page" }, action: if again { "build.rebuilt" } else { "build.started" }, pipeline: p.slug.clone(), target: ("build", "${p.slug} #$n"), facts: [told("Branch", s.branch), told("Commit", s.commit)] }, now)?
+        write(Act { who: if s.by == "" { s.source.clone() } else { s.by.clone() }, via: if s.via != "" { s.via.clone() } else if s.source == "webhook" { "webhook" } else { "page" }, action: if again { "build.rebuilt" } else { "build.started" }, pipeline: p.slug.clone(), target: ("build", "${p.slug} #$n"), facts: [told("Branch", s.branch), told("Commit", s.commit), told("Token", s.token.1)] }, now)?
         n
     } } catch { x => fail broken(x) }
 }
 
 /// Asks a build to end. What has not started ends now, and runners hear of it with their next message.
-pub fn cancel(b: Build, who: str) needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
+pub fn cancel(b: Build, who: str, via: str = "page", token: str = "") needs { sql.Db, bl.Log, bl.Live, std.sys.Clock } fails { bl.Fail } {
     let slug = pipeline_of(b.pipeline_id)?.slug
-    let _ = acted("UPDATE builds SET cancel_ms = ? WHERE id = ? AND cancel_ms = 0 AND finished_ms = 0", [sql.int(now_ms()), sql.int(b.id)], Act { who: who.clone(), action: "build.canceled", pipeline: slug.clone(), target: ("build", "$slug #${b.number}"), facts: [told("Branch", b.branch), told("Commit", b.commit_sha)] })?
+    let _ = acted("UPDATE builds SET cancel_ms = ? WHERE id = ? AND cancel_ms = 0 AND finished_ms = 0", [sql.int(now_ms()), sql.int(b.id)], Act { who: who.clone(), via: via.clone(), action: "build.canceled", pipeline: slug.clone(), target: ("build", "$slug #${b.number}"), facts: [told("Branch", b.branch), told("Commit", b.commit_sha), told("Token", token)] })?
     settle(b.id)?
 }

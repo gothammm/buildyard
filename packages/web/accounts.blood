@@ -60,6 +60,8 @@ pub fn set_account(name: str, password: str, who: str, via: str, role: str = "")
     let gets = if role != "" { role.clone() } else if has_users()? { "member" } else { "admin" }
     let _ = acted("INSERT INTO users (name, password, role, created_ms) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [sql.text(name), sql.text(stored), sql.text(gets), sql.int(now_ms())], Act { who: who.clone(), via: via.clone(), action: if known { "access.password_changed" } else { "access.user_added" }, target: ("user", name.clone()), facts: if known { [] } else { [told("Role", role_name(gets))] } })?
     let _ = change("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = ?)", [sql.text(name)])?
+    // Somebody else who sets the password does not trust what was there before.
+    if who != name { let _ = change("DELETE FROM api_tokens WHERE user_id = (SELECT id FROM users WHERE name = ?)", [sql.text(name)])? }
 }
 
 pub fn has_users() -> bool needs { sql.Db, bl.Log } fails { bl.Fail } { count("SELECT count(*) AS n FROM users", [])? > 0 }

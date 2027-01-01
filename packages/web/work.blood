@@ -433,6 +433,8 @@ pub fn after_restore(data: str) -> i64 needs { sql.Db, bl.Log, std.sys.Clock, st
         let ended = sql.exec("UPDATE builds SET state = 'canceled', cancel_ms = ?, finished_ms = ? WHERE finished_ms = 0", [sql.int(now), sql.int(now)])?
         let _ = sql.exec("UPDATE jobs SET out_bytes = 0 WHERE out_bytes > 0", [])?
         let _ = sql.exec("DELETE FROM sessions", [])?
+        let _ = sql.exec("DELETE FROM api_tokens", [])?
+        let _ = sql.exec("UPDATE builds SET report_ms = -1", [])?
         let _ = sql.exec("DELETE FROM runners", [])?
         write(Act { who: "command line", via: "command", action: "server.restored", facts: [told("Canceled builds", "$ended")] }, now)?
     } } catch { x => fail broken(x) }

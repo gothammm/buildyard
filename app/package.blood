@@ -23,6 +23,13 @@ Package {
             source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", tag: "v0.22.0", path: "packages/db" }
             caps: [.Clock, .Net, .Scheduler]
         }
+        Dep {
+            name: "bl.auth"
+            source: .Git { url: "https://github.com/anything-that-has-blood/bloodline.git", tag: "v0.22.0", path: "packages/auth" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }

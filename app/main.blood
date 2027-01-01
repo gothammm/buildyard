@@ -8,7 +8,8 @@ const FILE: str = ".buildyard/pipeline.yml"
 priv struct Stop { code: u8, text: str }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let c = read(std.os.args()) catch { u => { std.sys.Stdio.eprintln("buildyard: ${u.text}. See buildyard help"); return 2 } }
+    let (settings, args) = with_settings(std.os.args()) catch { u => { std.sys.Stdio.eprintln("buildyard: ${u.text}. See buildyard help"); return 2 } }
+    let c = read(args) catch { u => { std.sys.Stdio.eprintln("buildyard: ${u.text}. See buildyard help"); return 2 } }
     try {
         match c {
             .Help => { print(HELP)?; 0 }
@@ -16,11 +17,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
             .Validate { json } => validate(json)?
             .Run { o } => run(o)?
             .ClearCache => clear_cache()?
-            .Serve { o } => serve(o)?
-            .Work { o } => provide { std.tasks.PoolTasks } { work(o)? }
+            .Serve { o } => serve(o, settings)?
+            .Work { o } => provide { std.tasks.PoolTasks } { work(o, settings)? }
+            .Courier => provide { std.tasks.PoolTasks } { courier(settings)? }
+            .Settings => { print(show_settings(settings))?; 0 }
             .AddUser { name, data, stdin, role } => add_user(name, data, stdin, role)?
-            .Backup { file, data } => backup(file, data)?
-            .Restore { file, data, key } => restore(file, data, key)?
+            .Backup { file, data } => backup(file, data, settings)?
+            .Restore { file, data, key } => restore(file, data, key, settings)?
         }
     } catch {
         Stop { code, text } => { if !text.is_empty() { std.sys.Stdio.eprintln("buildyard: $text") }; code }

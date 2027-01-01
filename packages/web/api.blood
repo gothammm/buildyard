@@ -1,0 +1,231 @@
+/// What programs and agents can ask and do, with a token of a person. The API and the tools of `/mcp` are both made of these functions.
+/// A token can do no more than its person, and never approves, changes settings or sees a secret.
+namespace yard.web
+
+@derive(sql.Row)
+pub struct ApiToken { pub id: i64, pub user_id: i64, pub name: str, pub builds: i64, pub created_ms: i64, pub expires_ms: i64, pub seen_ms: i64 }
+
+priv const T: str = "SELECT id, user_id, name, builds, created_ms, expires_ms, seen_ms FROM api_tokens"
+
+pub const BUILDS_AN_HOUR: i64 = 10
+
+/// Who asks, and with which token. `via` is api or agent.
+pub struct Caller { pub user: User, pub token: ApiToken, pub via: str }
+
+pub fn api_tokens(user: i64) -> Vec<ApiToken> needs { sql.Db, bl.Log } fails { bl.Fail } { rows_of<ApiToken>("$T WHERE user_id = ? ORDER BY id", [sql.int(user)])? }
+
+/// A token for programs of this person. This is the only time that it is shown. `builds` lets it start and cancel builds.
+pub fn add_api_token(me: User, name: str, builds: bool, days: i64) -> str needs { sql.Db, bl.Log, std.sys.Clock, std.sys.Random } fails { bl.Fail } {
+    if name == "" || name.len() > 60 { fail bl.invalid("name", "must have 1 to 60 characters") }
+    if days < 1 || days > 365 { fail bl.invalid("duration", "must be 1 to 365 days") }
+    if builds && !allows(me.role, "member") { fail bl.invalid("right", "to start builds needs the role Member") }
+    let now = now_ms()
+    let _ = change("DELETE FROM api_tokens WHERE expires_ms < ?", [sql.int(now)])?
+    if api_tokens(me.id)?.len() >= 50 { fail bl.invalid("list", "is full. Delete a token first") }
+    let key = "yard_api_${secret()?}"
+    let _ = acted("INSERT INTO api_tokens (hash, user_id, name, builds, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?)", [sql.text(hash(key)), sql.int(me.id), sql.text(name), sql.int(if builds { 1 } else { 0 }), sql.int(now), sql.int(now + days * DAY_MS)], Act { who: me.name.clone(), action: "access.api_token_added", target: ("token", name.clone()), facts: [told("Rights", rights(builds)), told("Days", "$days")] })?
+    key
+}
+
+priv fn rights(builds: bool) -> str { if builds { "Read and build" } else { "Read" } }
+
+pub fn remove_api_token(me: User, id: i64) needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let .Some(t) = row_of<ApiToken>("$T WHERE id = ? AND user_id = ?", [sql.int(id), sql.int(me.id)])? else { return }
+    let _ = acted("DELETE FROM api_tokens WHERE id = ?", [sql.int(t.id)], Act { who: me.name.clone(), action: "access.api_token_deleted", target: ("token", t.name.clone()) })?
+}
+
+/// The person behind `authorization: Bearer yard_api_…`, or 401.
+pub fn caller(req: bl.Req, via: str) -> Caller needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let sent = req.header("authorization") ?? ""
+    if !sent.starts_with("Bearer yard_api_") { fail .Unauthorized }
+    let now = now_ms()
+    let .Some(t) = row_of<ApiToken>("$T WHERE hash = ? AND expires_ms > ?", [sql.text(hash(sent[7..])), sql.int(now)])? else { fail .Unauthorized }
+    let .Some(u) = row_of<User>("SELECT id, name, password, role FROM users WHERE id = ?", [sql.int(t.user_id)])? else { fail .Unauthorized }
+    // Once an hour is enough to see which tokens nobody uses.
+    if now - t.seen_ms > 3_600_000 { let _ = change("UPDATE api_tokens SET seen_ms = ? WHERE id = ?", [sql.int(now), sql.int(t.id)])? }
+    Caller { user: u, token: t, via: via.clone() }
+}
+
+/// Whether this caller may start and cancel builds: the token and the person behind it both have to.
+pub fn Caller.may_build(c: Caller) -> bool { c.token.builds == 1 && allows(c.user.role, "member") }
+
+// ── What they get ──
+
+@derive(std.Json)
+pub struct PipelineItem { pub pipeline: str, pub name: str, pub repository: str, pub default_branch: str, pub url: str, pub last_build: Option<BuildItem> }
+@derive(std.Json)
+pub struct BuildItem { pub number: i64, pub state: str, pub source: str, pub branch: str, pub commit: str, pub message: str, pub author: str, pub started_by: str, pub created_ms: i64, pub started_ms: i64, pub finished_ms: i64 }
+@derive(std.Json)
+pub struct StepItem { pub step: str, pub label: str, pub state: str, pub reason: str, pub environment: str, pub log_lines: i64, pub started_ms: i64, pub finished_ms: i64 }
+/// `next` says what would move the build on, if a person has to do it.
+@derive(std.Json)
+pub struct BuildFull { pub pipeline: str, pub url: str, pub finished: bool, pub build: BuildItem, pub steps: Vec<StepItem>, pub next: str }
+@derive(std.Json)
+pub struct LineItem { pub line: i64, pub text: str }
+@derive(std.Json)
+pub struct FailureItem { pub step: str, pub reason: str, pub happened: str, pub advice: str, pub command: str, pub defined_in: str, pub error_line: i64, pub log: Vec<LineItem> }
+@derive(std.Json)
+pub struct Failures { pub pipeline: str, pub number: i64, pub state: str, pub failures: Vec<FailureItem> }
+@derive(std.Json)
+pub struct LogPart { pub step: str, pub state: str, pub log_lines: i64, pub lines: Vec<LineItem>, pub next_from: i64 }
+@derive(std.Json)
+pub struct EnvironmentItem { pub environment: str, pub url: str, pub branches: str, pub needs_approval: bool, pub deployed_build: i64, pub deployed_commit: str }
+@derive(std.Json)
+pub struct RunnerItem { pub name: str, pub queue: str, pub isolation: str, pub system: str, pub version: str, pub online: bool }
+@derive(std.Json)
+pub struct Started { pub number: i64, pub url: str, pub already_there: bool }
+@derive(std.Json)
+pub struct MistakeItem { pub line: u64, pub text: str }
+@derive(std.Json)
+pub struct Checked { pub valid: bool, pub steps: Vec<str>, pub mistakes: Vec<MistakeItem> }
+
+pub fn item_of(b: Build) -> BuildItem { BuildItem { number: b.number, state: b.state.clone(), source: b.source.clone(), branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), started_by: b.created_by.clone(), created_ms: b.created_ms, started_ms: b.started_ms, finished_ms: b.finished_ms } }
+
+/// The address without a password that somebody may have put into it before that was refused.
+pub fn pipeline_items(url: str) -> Vec<PipelineItem> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let out: Vec<PipelineItem> = []
+    for p in pipelines()? {
+        let last = builds(p.id, "", 1)?.rows
+        out.push(PipelineItem { pipeline: p.slug.clone(), name: p.name.clone(), repository: p.repo.clone(), default_branch: p.default_branch.clone(), url: "$url/p/${p.slug}", last_build: if last.is_empty() { .None } else { .Some(item_of(last[0])) } })
+    }
+    out
+}
+
+pub fn full(url: str, p: Pipeline, b: Build) -> BuildFull needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let here = "$url/p/${p.slug}/${b.number}"
+    let all = jobs(b.id)?
+    let waits = [j.label.clone() for j in all if j.state == "blocked"]
+    BuildFull {
+        pipeline: p.slug.clone(), url: here.clone(), finished: b.finished_ms > 0, build: item_of(b)
+        steps: [StepItem { step: j.step.clone(), label: j.label.clone(), state: j.state.clone(), reason: j.reason.clone(), environment: j.environment.clone(), log_lines: j.log_lines, started_ms: j.started_ms, finished_ms: j.finished_ms } for j in all]
+        next: if waits.is_empty() { "" } else { "${std.text.join(waits, ", ")} waits for the approval of a person, which only they can give, at $here" }
+    }
+}
+
+priv fn lines_of(data: str, j: Job, from: i64, many: i64) -> Vec<LineItem> needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    // One line can be as long as a whole log.
+    [LineItem { line: l.0, text: short(l.1, 2_000) } for l in read_log(data, j.id, from, many)?]
+}
+
+/// The steps that failed, each with the log around the first line that looks like an error, or its end.
+pub fn failures(data: str, p: Pipeline, b: Build) -> Failures needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    let all = jobs(b.id)?
+    let steps = steps_of(b, all)
+    let out: Vec<FailureItem> = []
+    for j in all {
+        if j.state != "failed" { continue }
+        let at = if j.place >= 0 && j.place.to_u64() < steps.len() { steps[j.place.to_u64()].run_line } else { 0u64 }
+        let from = std.num.max(if j.error_line > 0 { j.error_line - 10 } else { j.log_lines - 39 }, 1)
+        out.push(FailureItem { step: j.step.clone(), reason: j.reason.clone(), happened: j.happened.clone(), advice: j.advice.clone(), command: j.command.clone(), defined_in: if at > 0 { "${p.path}:$at" } else { p.path.clone() }, error_line: j.error_line, log: lines_of(data, j, from, 40)? })
+    }
+    Failures { pipeline: p.slug.clone(), number: b.number, state: b.state.clone(), failures: out }
+}
+
+/// Without `from` it is the end of the log, which mostly says what matters.
+pub fn log_part(data: str, b: Build, step: str, from: i64, many: i64) -> LogPart needs { sql.Db, bl.Log, std.sys.Fs } fails { bl.Fail } {
+    if many < 1 || many > 500 { fail bl.invalid("lines", "must be 1 to 500") }
+    for j in jobs(b.id)? {
+        if j.step != step { continue }
+        let first = std.num.max(if from > 0 { from } else { j.log_lines - many + 1 }, 1)
+        let lines = lines_of(data, j, first, many)?
+        let after = first + lines.len().to_i64()
+        return LogPart { step: j.step.clone(), state: j.state.clone(), log_lines: j.log_lines, lines, next_from: if after <= j.log_lines || j.finished_ms == 0 { after } else { 0 } }
+    }
+    fail bl.Fail.NotFound
+}
+
+pub fn environment_items(p: Pipeline) -> Vec<EnvironmentItem> needs { sql.Db, bl.Log } fails { bl.Fail } {
+    let out: Vec<EnvironmentItem> = []
+    for x in environments(p.id)? {
+        let (number, commit) = match deployed(x.id)? { .Some(j) => { let b = build_of(j.build_id)?; (b.number, b.commit_sha.clone()) }, .None => (0i64, "") }
+        out.push(EnvironmentItem { environment: x.name.clone(), url: x.url.clone(), branches: x.branches.clone(), needs_approval: x.approval == 1, deployed_build: number, deployed_commit: commit })
+    }
+    out
+}
+
+pub fn runner_items() -> Vec<RunnerItem> needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let now = now_ms()
+    [RunnerItem { name: r.name.clone(), queue: r.queue.clone(), isolation: r.isolation.clone(), system: r.system.clone(), version: r.version.clone(), online: now - r.seen_ms < ONLINE_MS } for r in rows_of<Runner>("SELECT name, queue, isolation, system, version, seen_ms FROM runners ORDER BY name", [])?]
+}
+
+pub fn check_file(text: str) -> Checked {
+    match try yard.core.parse(text) {
+        .Ok(p) => Checked { valid: true, steps: [s.key.clone() for s in p.steps], mistakes: [] }
+        .Err(x) => Checked { valid: false, steps: [], mistakes: [MistakeItem { line: m.line, text: m.text.clone() } for m in x.mistakes] }
+    }
+}
+
+// ── What they do ──
+
+/// Starts a build, or gives the one of this commit that goes on or has passed: an agent that repeats itself must not fill the runners.
+pub fn start_for(c: Caller, url: str, p: Pipeline, branch: str, commit: str) -> Started needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    let on = if branch == "" { p.default_branch.clone() } else { branch.clone() }
+    if !yard.core.is_branch(on) { fail bl.invalid("branch", "is not the name of a branch") }
+    if commit != "" && !yard.core.is_commit(commit) { fail bl.invalid("commit", "must have all 40 digits") }
+    let same = if commit == "" { rows_of<Number>("SELECT number AS n FROM builds WHERE pipeline_id = ? AND branch = ? AND state = 'queued' AND commit_sha = '' ORDER BY number DESC LIMIT 1", [sql.int(p.id), sql.text(on)])? }
+        else { rows_of<Number>("SELECT number AS n FROM builds WHERE pipeline_id = ? AND branch = ? AND commit_sha = ? AND (finished_ms = 0 OR state = 'passed') ORDER BY number DESC LIMIT 1", [sql.int(p.id), sql.text(on), sql.text(commit)])? }
+    if !same.is_empty() { return Started { number: same[0].n, url: "$url/p/${p.slug}/${same[0].n}", already_there: true } }
+    begin(c, url, p, Start { branch: on, commit: commit.clone(), source: c.via.clone() })?
+}
+
+pub fn rebuild_for(c: Caller, url: str, p: Pipeline, b: Build) -> Started needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if b.finished_ms == 0 { return Started { number: b.number, url: "$url/p/${p.slug}/${b.number}", already_there: true } }
+    begin(c, url, p, Start { branch: b.branch.clone(), commit: b.commit_sha.clone(), message: b.message.clone(), author: b.author.clone(), source: "rebuild" })?
+}
+
+priv fn begin(c: Caller, url: str, p: Pipeline, s: Start) -> Started needs { sql.Db, bl.Log, std.sys.Clock } fails { bl.Fail } {
+    if count("SELECT count(*) AS n FROM builds WHERE api_token = ? AND created_ms > ?", [sql.int(c.token.id), sql.int(now_ms() - 3_600_000)])? >= BUILDS_AN_HOUR { fail .TooManyRequests }
+    let n = start(p, Start { by: c.user.name.clone(), via: c.via.clone(), token: (c.token.id, c.token.name.clone()), ..s.clone() })?
+    Started { number: n, url: "$url/p/${p.slug}/$n", already_there: false }
+}
+
+// ── The API ──
+
+@derive(std.Json)
+priv struct StartIn { branch: str = "", commit: str = "" }
+@derive(std.Json)
+priv struct Items<X: std.Json> { items: Vec<X> }
+
+/// Routes that only a token opens: a browser would send its session with a request of another website.
+priv fn for_program(o: Options, c: Caller, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    if !c.may_build() { fail .Forbidden }
+    let .Some(p) = pipeline(req.param("slug") ?? "")? else { fail bl.Fail.NotFound }
+    if route == .ApiStart {
+        let w = req.json<StartIn>()?
+        let s = start_for(c, o.url, p, w.branch, w.commit)?
+        return bl.Resp.json(if s.already_there { 200 } else { 201 }, s)
+    }
+    let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
+    if route == .ApiRebuild { let s = rebuild_for(c, o.url, p, b)?; return bl.Resp.json(if s.already_there { 200 } else { 201 }, s) }
+    cancel(b, c.user.name, c.via, c.token.name)?
+    bl.Resp.json(202, full(o.url, p, build_of(b.id)?)?)
+}
+
+/// Reading is the same for a token and for a session.
+priv fn for_reader(o: Options, route: Route, req: bl.Req) -> bl.Resp needs { Uses } fails { bl.Fail } {
+    if route == .ApiPipelines { return bl.Resp.json(200, Items<PipelineItem> { items: pipeline_items(o.url)? }) }
+    if route == .ApiRunners { return bl.Resp.json(200, Items<RunnerItem> { items: runner_items()? }) }
+    let .Some(p) = pipeline(req.param("slug") ?? "")? else { fail bl.Fail.NotFound }
+    match route {
+        .ApiBuilds => {
+            let l = builds(p.id, req.query("cursor") ?? "", limit(req)?)?
+            return bl.Resp.json(200, BuildPart { items: [item_of(b) for b in l.rows], newer: l.newer.clone(), older: l.older.clone() })
+        }
+        .ApiEnvironments => return bl.Resp.json(200, Items<EnvironmentItem> { items: environment_items(p)? })
+        .ApiDeployments => {
+            let .Some(x) = environment(p.id, req.param("env") ?? "")? else { fail bl.Fail.NotFound }
+            let l = deployments(x.id, req.query("cursor") ?? "", limit(req)?)?
+            let items: Vec<DeploymentItem> = []
+            for j in l.rows { let b = build_of(j.build_id)?; items.push(DeploymentItem { build: b.number, step: j.step.clone(), state: j.state.clone(), commit: b.commit_sha.clone(), branch: b.branch.clone(), approved_by: j.decided_by.clone(), runner: j.runner.clone(), started_ms: j.started_ms, finished_ms: j.finished_ms }) }
+            return bl.Resp.json(200, DeploymentPart { items, newer: l.newer.clone(), older: l.older.clone() })
+        }
+        _ => {}
+    }
+    let .Some(b) = build(p.id, number(req.param("number"))?)? else { fail bl.Fail.NotFound }
+    match route {
+        .ApiBuild => bl.Resp.json(200, full(o.url, p, b)?)
+        .ApiFailure => bl.Resp.json(200, failures(o.data, p, b)?)
+        .ApiLog => bl.Resp.json(200, log_part(o.data, b, req.param("step") ?? "", number(.Some(req.query("from") ?? "0"))?, number(.Some(req.query("lines") ?? "200"))?)?)
+        _ => fail bl.Fail.NotFound
+    }
+}
