@@ -2,7 +2,9 @@
 
 <p align="center">Self-hosted CI/CD. Every step in a sandbox, every pipeline in view.</p>
 
-<p align="center"><b>Alpha</b> · <a href="https://gothammm.github.io/buildyard/">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="docs/PIPELINE.md">Pipeline file</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
+<p align="center"><img alt="Alpha version" src="docs/images/alpha.svg" width="140" height="28"></p>
+
+<p align="center"><a href="https://gothammm.github.io/buildyard/">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="docs/PIPELINE.md">Pipeline file</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="LICENSE">MIT license</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/build-dark.png">
@@ -11,7 +13,7 @@
 
 Buildyard is one program, written in [Blood](https://github.com/anomalyco/blood). It runs a pipeline on your machine with one command, or serves your team with login, webhooks and runners on your machines.
 
-**Status: alpha.** The commands and the pipeline file can still change between versions.
+The commands and the pipeline file can still change between versions.
 
 ## Features
 

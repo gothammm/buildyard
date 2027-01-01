@@ -5,7 +5,7 @@ pre { margin: 0; overflow-x: auto; font: 14px/24px Mono, monospace } pre b { fon
 p a, dd a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px }
 h3 { margin: 0; font: 20px/24px Head, sans-serif }
 .bar { max-width: none } .bar nav { justify-content: flex-end }
-.alpha { padding: 2px 8px; border: 2px solid var(--edge); clip-path: var(--notch); font: 600 14px/20px Body, sans-serif }
+.alpha { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 12px; background: #ffd23f; color: #241f18; clip-path: var(--notch); font: 600 14px/20px Body, sans-serif; white-space: nowrap } .alpha::before { content: ""; width: 8px; height: 8px; background: currentColor }
 main { gap: 0; padding: 0 32px } footer { display: flex; align-items: center; gap: 24px; padding: 24px 32px; background: var(--surface); border-top: 2px solid var(--line); font-size: 14px; color: var(--muted) } footer .home { flex: 1; color: var(--ink) } footer a:hover { text-decoration: underline }
 .hero { display: flex; align-items: center; gap: 48px; padding: 72px 0 48px } .hero > div { flex: 1; min-width: 0; display: grid; gap: 24px }
 .hero h1 { max-width: 800px; font-size: 80px; line-height: 72px; text-wrap: balance } .hero p { max-width: 680px; text-wrap: balance; font-size: 20px; line-height: 30px; color: var(--muted) } .hero .blocks { margin-right: 64px }
@@ -50,3 +50,4 @@ main { gap: 0; padding: 0 32px } footer { display: flex; align-items: center; ga
   .machine { padding: 16px } .machine > div, .ways, .more { grid-template-columns: minmax(0, 1fr) } .way { grid-template-rows: none; padding: 16px } .box > .name { padding: 16px } .failure dl { flex-direction: column; gap: 12px } .cache i { height: 24px }
   .install > .box { padding: 24px 16px } .install pre { padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere } .install .button { flex: 1 } footer { flex-wrap: wrap; padding: 24px 16px } footer .home { flex-basis: 100% }
 }
+@media (max-width: 365px) { .bar > .button { display: none } }
