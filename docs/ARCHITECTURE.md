@@ -213,7 +213,9 @@ A sandbox starts and ends in about 0.12 s with both.
 2. Create the container and copy the code to `/work` and the script to `/buildyard` with `docker cp`. Nothing of the host is mounted. Both are anonymous volumes, because what gVisor writes to the layer of a container may not be visible to `docker cp`.
 3. Run the commands in one shell. The script notes the number of each command before it starts, so a failure names the exact one.
 4. Stream the log, then copy the outputs.
-5. Inspect the result, remove the sandbox and its anonymous volumes. Cache volumes stay.
+5. Report the result, and remove the sandbox with its anonymous volumes while the next step starts. A run ends only after all of them are gone. Cache volumes stay.
+
+**Killed runs.** Each run holds the lock of a file in `~/.cache/buildyard/alive`, and its containers have the name of that file as the label `buildyard.run`. The system drops the lock when the program ends, also after SIGKILL or a power failure. The next run that starts, of any project, looks for files without a lock and removes the containers, volumes, code and scripts of those runs. A run that goes on, a run that uses another Docker and containers without the label are not touched.
 
 **Permissions**
 
